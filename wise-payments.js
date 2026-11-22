@@ -8,6 +8,8 @@
 
 const wise = require('./wise');
 const withdrawals = require('./withdrawals');
+const audit = require('./audit');
+const { FX_SOURCE } = require('./currency');
 
 const REFRESH_LIMIT = 25; // quanti bonifici non chiusi si ricontrollano a ogni apertura della pagina
 
@@ -146,14 +148,22 @@ async function listPayments(pool, companyId, limit = 50) {
 // (company_id, auto_source, auto_period) fa da paracadute contro i doppioni.
 async function trackExpense(pool, payment, toEurRate, now = new Date()) {
     const fromSource = payment.source_amount != null;
-    let eur = parseFloat(fromSource ? payment.source_amount : payment.target_amount);
+    const written = parseFloat(fromSource ? payment.source_amount : payment.target_amount);
     const currency = fromSource ? payment.source_currency : payment.target_currency;
+    // Moneta base dell'azienda: la spesa è scritta lì (Scaling in EUR, Oakstone in USD).
+    const baseRow = await pool.query(`SELECT base_currency FROM companies WHERE id = $1`, [payment.company_id]);
+    const base = (baseRow.rows[0] && baseRow.rows[0].base_currency) || 'EUR';
+    let eur = written;
     let exchange = '';
-    if (currency !== 'EUR') {
-        const rate = await toEurRate(currency, 'latest');
-        exchange = ` Cambio ${currency}→EUR ${rate.rate} del ${rate.date}.`;
-        eur = Math.round(eur * rate.rate * 100) / 100;
+    let fx = { rate: null, date: null, source: null };
+    if (currency !== base) {
+        const rate = await toEurRate(currency, 'latest', base);
+        exchange = ` Cambio ${currency}→${base} ${rate.rate} del ${rate.date}.`;
+        eur = Math.round(written * rate.rate * 100) / 100;
+        fx = { rate: rate.rate, date: /^\d{4}-\d{2}-\d{2}$/.test(rate.date || '') ? rate.date : null, source: FX_SOURCE };
     }
+    // Per un'azienda in EUR la spesa resta com'era (importo in euro); fuori dall'euro tiene anche la cifra scritta.
+    const keepOriginal = base !== 'EUR' && currency !== base;
     const day = now.toISOString().slice(0, 10);
     const description = payment.recipient_name + (payment.reference ? ` — ${payment.reference}` : '');
     const notes = `Bonifico Wise n. ${payment.wise_transfer_id}: ${payment.target_amount} ${payment.target_currency} a ${payment.recipient_name}` +
@@ -162,16 +172,23 @@ async function trackExpense(pool, payment, toEurRate, now = new Date()) {
         `.${exchange} Segnata in automatico quando il bonifico è partito.`;
     const source = `wise:${payment.wise_transfer_id}`;
     const ins = await pool.query(
-        `INSERT INTO expenses (company_id, description, amount, category, date, notes, auto_source, auto_period, account)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'Wise')
-         ON CONFLICT (company_id, auto_source, auto_period) WHERE auto_source IS NOT NULL DO NOTHING
-         RETURNING id`,
-        [payment.company_id, description.slice(0, 250), eur, payment.category || 'Altro', day, notes, source, day.slice(0, 7)]
+        `INSERT INTO expenses (company_id, description, amount, category, date, notes, auto_source, auto_period, account,
+                               currency, amount_original, fx_rate, fx_rate_date, fx_source)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'Wise', $9, $10, $11, $12, $13)
+         ON CONFLICT (company_id, auto_source, auto_period) WHERE auto_source IS NOT NULL AND deleted_at IS NULL DO NOTHING
+         RETURNING *`,
+        [payment.company_id, description.slice(0, 250), eur, payment.category || 'Altro', day, notes, source, day.slice(0, 7),
+         keepOriginal ? currency : base, keepOriginal ? written : null, fx.rate, fx.date, fx.source]
     );
+    if (ins.rows[0]) {
+        try {
+            await audit.record(pool, { companyId: payment.company_id, actor: 'system:wise', entity: 'expense', entityId: ins.rows[0].id, action: 'create', after: ins.rows[0] });
+        } catch (e) { console.error('Audit spesa Wise:', e.message); }
+    }
     let expenseId = ins.rows[0] && ins.rows[0].id;
     if (!expenseId) {
         const old = await pool.query(
-            `SELECT id FROM expenses WHERE company_id = $1 AND auto_source = $2 ORDER BY id LIMIT 1`,
+            `SELECT id FROM expenses WHERE company_id = $1 AND auto_source = $2 AND deleted_at IS NULL ORDER BY id LIMIT 1`,
             [payment.company_id, source]
         );
         expenseId = old.rows[0] && old.rows[0].id;

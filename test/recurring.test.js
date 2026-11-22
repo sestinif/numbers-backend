@@ -47,7 +47,7 @@ test('una regola fissa genera una voce già confermata, con conto e tipo', async
     assert.strictEqual(ins.params[7], '2026-10');
     assert.strictEqual(ins.params[4], '2026-10-14');
     // Una regola in euro: la voce è in euro, senza cifra originale.
-    assert.deepStrictEqual(ins.params.slice(11), ['EUR', null]);
+    assert.deepStrictEqual(ins.params.slice(11, 13), ['EUR', null]);
 });
 
 test('una regola variabile genera una voce da confermare', async () => {

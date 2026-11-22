@@ -24,6 +24,11 @@ const wisePayments = require('./wise-payments');
 const withdrawals = require('./withdrawals');
 const payPin = require('./pay-pin');
 const companyLogo = require('./company-logo');
+const audit = require('./audit');
+const softDelete = require('./soft-delete');
+const taxProfile = require('./tax-profile');
+const form5472Pack = require('./form-5472-pack');
+const wiseLedger = require('./wise-ledger');
 
 // Multer: memory storage, 5MB max, only images/pdf
 const receiptUpload = multer({
@@ -396,6 +401,48 @@ app.post('/api/auth/reset-password', emailAuthOnly, authLimiter, [
     }
 });
 
+// ============= HELPER: transazioni, storico, cancellazioni morbide =============
+
+// Esegue `fn(db)` in una transazione: la modifica e la riga di storico che la racconta
+// partono insieme o non parte niente.
+async function withTx(fn) {
+    const client = await pool.connect();
+    try {
+        await client.query('BEGIN');
+        const out = await fn(client);
+        await client.query('COMMIT');
+        return out;
+    } catch (e) {
+        try { await client.query('ROLLBACK'); } catch (_) { /* connessione già chiusa */ }
+        throw e;
+    } finally {
+        client.release();
+    }
+}
+
+// L'azienda dell'utente con la sua moneta base, o null se non è sua.
+async function ownCompanyRow(companyId, userId) {
+    const r = await pool.query('SELECT * FROM companies WHERE id = $1 AND user_id = $2', [companyId, userId]);
+    return r.rows[0] || null;
+}
+
+function logChange(db, req, companyId, entity, entityId, action, before, after) {
+    return audit.record(db, { companyId, userId: req.user && req.user.id, entity, entityId, action, before, after });
+}
+
+// Cancella "morbido" (deleted_at + storico) le aziende con la conformità accesa, fisicamente Scaling: vedi soft-delete.js.
+function softDeleteRows(db, req, table, entity, where, params, opts) {
+    return softDelete.remove(db, req.user.id, table, entity, where, params, opts);
+}
+
+// Giorno YYYY-MM-DD di una colonna DATE (il driver la legge come mezzanotte locale).
+function dayOf(value) {
+    if (value instanceof Date) return `${value.getFullYear()}-${String(value.getMonth() + 1).padStart(2, '0')}-${String(value.getDate()).padStart(2, '0')}`;
+    return value ? String(value).slice(0, 10) : '';
+}
+
+const round2 = n => Math.round(n * 100) / 100;
+
 // ============= COMPANIES ROUTES =============
 
 // Get all companies for user
@@ -422,12 +469,17 @@ app.post('/api/companies', authenticateToken, [
     }
 
     const { name, address, email, tax_id, payment_info } = req.body;
+    const baseCurrency = currency.normalizeCurrency(req.body.base_currency, 'USD'); // le aziende nuove nascono in dollari
 
     try {
-        const result = await pool.query(
-            'INSERT INTO companies (user_id, name, address, email, tax_id, payment_info) VALUES ($1, $2, $3, $4, $5, $6) RETURNING *',
-            [req.user.id, name, address, email, tax_id, payment_info]
-        );
+        const result = await withTx(async db => {
+            const r = await db.query(
+                'INSERT INTO companies (user_id, name, address, email, tax_id, payment_info, base_currency) VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING *',
+                [req.user.id, name, address, email, tax_id, payment_info, baseCurrency]
+            );
+            await logChange(db, req, r.rows[0].id, 'company', r.rows[0].id, 'create', null, r.rows[0]);
+            return r;
+        });
         res.status(201).json(result.rows[0]);
     } catch (error) {
         console.error('Errore create company:', error);
@@ -467,6 +519,17 @@ app.delete('/api/companies/:id', authenticateToken, async (req, res) => {
         const check = await pool.query('SELECT id FROM companies WHERE id = $1 AND user_id = $2', [id, req.user.id]);
         if (check.rows.length === 0) {
             return res.status(404).json({ error: 'Azienda non trovata' });
+        }
+
+        // Le fatture già inviate non si cancellano mai davvero: finché ce n'è una, l'azienda resta.
+        const sent = await pool.query(
+            `SELECT 1 FROM invoices i JOIN sent_emails s ON s.invoice_id = i.id AND s.company_id = i.company_id
+             JOIN companies co ON co.id = i.company_id
+             WHERE i.company_id = $1 AND co.compliance_enabled LIMIT 1`,
+            [id]
+        );
+        if (sent.rows.length > 0) {
+            return res.status(409).json({ error: 'Questa azienda ha fatture già inviate: non si può eliminare.' });
         }
 
         await pool.query('DELETE FROM companies WHERE id = $1', [id]);
@@ -646,6 +709,28 @@ app.delete('/api/customers/:id', authenticateToken, async (req, res) => {
 
 // ============= INVOICES ROUTES =============
 
+// Totale della fattura nella moneta base, col cambio salvato: serve alle fatture scritte in un'altra valuta.
+// Se valuta e data non sono cambiate si tiene il cambio di prima. Per le aziende in EUR (Scaling), se il
+// cambio non arriva la fattura si salva comunque, come sempre; per le altre no: senza cambio il registro è incompleto.
+async function invoiceFx(total, cur, date, base, prev, compliance) {
+    const none = { base_total: null, fx_rate: null, fx_rate_date: null, fx_source: null };
+    cur = String(cur || base).trim().toUpperCase();
+    // Scaling (conformità spenta): le fatture restano com'erano, senza cambio salvato.
+    if (!compliance || cur === base || !/^[A-Z]{3}$/.test(cur)) return none;
+    if (prev && prev.fx_rate && String(prev.currency).toUpperCase() === cur && dayOf(prev.date) === String(date || '').slice(0, 10)) {
+        return { base_total: round2(parseFloat(total) * parseFloat(prev.fx_rate)), fx_rate: prev.fx_rate, fx_rate_date: dayOf(prev.fx_rate_date) || null, fx_source: prev.fx_source };
+    }
+    try {
+        const m = await currency.convertToBase(total, cur, date, base, aiCosts.toEurRate);
+        return { base_total: m.amount, fx_rate: m.fx_rate, fx_rate_date: m.fx_rate_date, fx_source: m.fx_source };
+    } catch (e) {
+        if (base === 'EUR') return none;
+        const err = new Error('Cambio non disponibile in questo momento. Riprova tra poco.');
+        err.status = 502;
+        throw err;
+    }
+}
+
 // Get all invoices for company
 app.get('/api/companies/:companyId/invoices', authenticateToken, async (req, res) => {
     const { companyId } = req.params;
@@ -658,7 +743,7 @@ app.get('/api/companies/:companyId/invoices', authenticateToken, async (req, res
         }
 
         const result = await pool.query(
-            'SELECT i.*, c.name as customer_name FROM invoices i LEFT JOIN customers c ON i.customer_id = c.id WHERE i.company_id = $1 ORDER BY i.date DESC',
+            'SELECT i.*, c.name as customer_name FROM invoices i LEFT JOIN customers c ON i.customer_id = c.id WHERE i.company_id = $1 AND i.deleted_at IS NULL ORDER BY i.date DESC',
             [companyId]
         );
         res.json(result.rows);
@@ -671,7 +756,7 @@ app.get('/api/companies/:companyId/invoices', authenticateToken, async (req, res
 // Create invoice
 app.post('/api/companies/:companyId/invoices', authenticateToken, async (req, res) => {
     const { companyId } = req.params;
-    const { customer_id, invoice_number, date, due_date, items, subtotal, tax, total, status, notes, currency } = req.body;
+    const { customer_id, invoice_number, date, due_date, items, subtotal, tax, total, status, notes } = req.body;
 
     // Validazione numerica
     if (isNaN(parseFloat(subtotal)) || isNaN(parseFloat(total))) {
@@ -680,8 +765,8 @@ app.post('/api/companies/:companyId/invoices', authenticateToken, async (req, re
 
     try {
         // Check ownership
-        const check = await pool.query('SELECT id FROM companies WHERE id = $1 AND user_id = $2', [companyId, req.user.id]);
-        if (check.rows.length === 0) {
+        const company = await ownCompanyRow(companyId, req.user.id);
+        if (!company) {
             return res.status(404).json({ error: 'Azienda non trovata' });
         }
 
@@ -696,12 +781,20 @@ app.post('/api/companies/:companyId/invoices', authenticateToken, async (req, re
             }
         }
 
-        const result = await pool.query(
-            'INSERT INTO invoices (company_id, customer_id, invoice_number, date, due_date, items, subtotal, tax, total, status, notes, currency) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12) RETURNING *',
-            [companyId, customer_id, invoice_number, date, due_date, JSON.stringify(items), subtotal, tax, total, status, notes, currency || 'EUR']
-        );
-        res.status(201).json(result.rows[0]);
+        const base = currency.normalizeCurrency(company.base_currency);
+        const invCurrency = req.body.currency || base;
+        const fx = await invoiceFx(total, invCurrency, date, base, null, company.compliance_enabled !== false);
+        const row = await withTx(async db => {
+            const result = await db.query(
+                'INSERT INTO invoices (company_id, customer_id, invoice_number, date, due_date, items, subtotal, tax, total, status, notes, currency, base_total, fx_rate, fx_rate_date, fx_source) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16) RETURNING *',
+                [companyId, customer_id, invoice_number, date, due_date, JSON.stringify(items), subtotal, tax, total, status, notes, invCurrency, fx.base_total, fx.fx_rate, fx.fx_rate_date, fx.fx_source]
+            );
+            await logChange(db, req, Number(companyId), 'invoice', result.rows[0].id, 'create', null, result.rows[0]);
+            return result.rows[0];
+        });
+        res.status(201).json(row);
     } catch (error) {
+        if (error.status) return res.status(error.status).json({ error: error.message });
         console.error('Errore create invoice:', error);
         res.status(500).json({ error: 'Errore nella creazione fattura' });
     }
@@ -710,7 +803,7 @@ app.post('/api/companies/:companyId/invoices', authenticateToken, async (req, re
 // Update invoice
 app.put('/api/invoices/:id', authenticateToken, async (req, res) => {
     const { id } = req.params;
-    const { customer_id, invoice_number, date, due_date, items, subtotal, tax, total, status, notes, currency } = req.body;
+    const { customer_id, invoice_number, date, due_date, items, subtotal, tax, total, status, notes } = req.body;
 
     // Validazione numerica
     if (isNaN(parseFloat(subtotal)) || isNaN(parseFloat(total))) {
@@ -720,44 +813,62 @@ app.put('/api/invoices/:id', authenticateToken, async (req, res) => {
     try {
         // Check ownership
         const check = await pool.query(
-            'SELECT i.id FROM invoices i JOIN companies co ON i.company_id = co.id WHERE i.id = $1 AND co.user_id = $2',
+            'SELECT i.*, co.base_currency AS _base, co.compliance_enabled AS _compliance FROM invoices i JOIN companies co ON i.company_id = co.id WHERE i.id = $1 AND co.user_id = $2 AND i.deleted_at IS NULL',
             [id, req.user.id]
         );
         if (check.rows.length === 0) {
             return res.status(404).json({ error: 'Fattura non trovata' });
         }
+        const prev = check.rows[0];
+        const base = currency.normalizeCurrency(prev._base);
+        const invCurrency = req.body.currency || base;
+        const fx = await invoiceFx(total, invCurrency, date, base, prev, prev._compliance !== false);
 
-        const result = await pool.query(
-            'UPDATE invoices SET customer_id = $1, invoice_number = $2, date = $3, due_date = $4, items = $5, subtotal = $6, tax = $7, total = $8, status = $9, notes = $10, currency = $11, updated_at = CURRENT_TIMESTAMP WHERE id = $12 RETURNING *',
-            [customer_id, invoice_number, date, due_date, JSON.stringify(items), subtotal, tax, total, status, notes, currency || 'EUR', id]
-        );
-        res.json(result.rows[0]);
+        const row = await withTx(async db => {
+            const result = await db.query(
+                'UPDATE invoices SET customer_id = $1, invoice_number = $2, date = $3, due_date = $4, items = $5, subtotal = $6, tax = $7, total = $8, status = $9, notes = $10, currency = $11, base_total = $12, fx_rate = $13, fx_rate_date = $14, fx_source = $15, updated_at = CURRENT_TIMESTAMP WHERE id = $16 RETURNING *',
+                [customer_id, invoice_number, date, due_date, JSON.stringify(items), subtotal, tax, total, status, notes, invCurrency, fx.base_total, fx.fx_rate, fx.fx_rate_date, fx.fx_source, id]
+            );
+            await logChange(db, req, prev.company_id, 'invoice', prev.id, 'update', prev, result.rows[0]);
+            return result.rows[0];
+        });
+        res.json(row);
     } catch (error) {
+        if (error.status) return res.status(error.status).json({ error: error.message });
         console.error('Errore update invoice:', error);
         res.status(500).json({ error: 'Errore nell\'aggiornamento fattura' });
     }
 });
 
-// Delete invoice
+// Delete invoice. La fattura NON viene cancellata davvero (deleted_at): resta nel registro per l'IRS,
+// e una fattura già inviata non si può togliere nemmeno dal database (trigger).
 app.delete('/api/invoices/:id', authenticateToken, async (req, res) => {
     const { id } = req.params;
 
     try {
         // Check ownership
         const check = await pool.query(
-            'SELECT i.id FROM invoices i JOIN companies co ON i.company_id = co.id WHERE i.id = $1 AND co.user_id = $2',
+            'SELECT i.id, i.company_id FROM invoices i JOIN companies co ON i.company_id = co.id WHERE i.id = $1 AND co.user_id = $2 AND i.deleted_at IS NULL',
             [id, req.user.id]
         );
         if (check.rows.length === 0) {
             return res.status(404).json({ error: 'Fattura non trovata' });
         }
+        const companyId = check.rows[0].company_id;
 
-        // Set invoice_id to NULL on reminders before deleting (preserve reminder history)
-        await pool.query('UPDATE reminders SET invoice_id = NULL WHERE invoice_id = $1', [id]);
-        // Rimuovi le spese-rimborso automatiche delle note collegate e riporta le note "in sospeso"
-        await pool.query(`DELETE FROM expenses WHERE expense_note_id IN (SELECT id FROM expense_notes WHERE invoice_id = $1)`, [id]);
-        await pool.query('UPDATE expense_notes SET completed = FALSE, invoice_id = NULL WHERE invoice_id = $1', [id]);
-        await pool.query('DELETE FROM invoices WHERE id = $1', [id]);
+        await withTx(async db => {
+            const sent = await db.query('SELECT 1 FROM sent_emails WHERE invoice_id = $1 AND company_id = $2 LIMIT 1', [id, companyId]);
+            // Set invoice_id to NULL on reminders before deleting (preserve reminder history)
+            await db.query('UPDATE reminders SET invoice_id = NULL WHERE invoice_id = $1', [id]);
+            // Togli le spese-rimborso automatiche delle note collegate (cancellazione morbida) e riporta le note "in sospeso"
+            await softDeleteRows(db, req, 'expenses', 'expense', 'expense_note_id IN (SELECT id FROM expense_notes WHERE invoice_id = $1)', [id]);
+            const notes = await db.query('SELECT * FROM expense_notes WHERE invoice_id = $1 AND deleted_at IS NULL', [id]);
+            for (const note of notes.rows) {
+                const upd = await db.query('UPDATE expense_notes SET completed = FALSE, invoice_id = NULL WHERE id = $1 RETURNING *', [note.id]);
+                await logChange(db, req, companyId, 'expense_note', note.id, 'update', note, upd.rows[0]);
+            }
+            await softDeleteRows(db, req, 'invoices', 'invoice', 'id = $1', [id], { afterExtra: { was_sent: sent.rows.length > 0 } });
+        });
         res.json({ message: 'Fattura eliminata con successo' });
     } catch (error) {
         console.error('Errore delete invoice:', error);
@@ -785,7 +896,7 @@ app.get('/api/companies/:companyId/expenses', authenticateToken, async (req, res
         catch (e) { console.error('Errore materializzazione ricorrenti:', e.message); }
 
         const result = await pool.query(
-            'SELECT * FROM expenses WHERE company_id = $1 ORDER BY date DESC',
+            'SELECT * FROM expenses WHERE company_id = $1 AND deleted_at IS NULL ORDER BY date DESC',
             [companyId]
         );
         res.json(result.rows);
@@ -810,19 +921,24 @@ app.post('/api/companies/:companyId/expenses', authenticateToken, async (req, re
 
     try {
         // Check ownership
-        const check = await pool.query('SELECT id FROM companies WHERE id = $1 AND user_id = $2', [companyId, req.user.id]);
-        if (check.rows.length === 0) {
+        const company = await ownCompanyRow(companyId, req.user.id);
+        if (!company) {
             return res.status(404).json({ error: 'Azienda non trovata' });
         }
 
+        // `amount` è nella moneta base dell'azienda; la cifra scritta in un'altra valuta resta in amount_original.
         let money;
-        try { money = await currency.toEurAmount(amount, req.body.currency, date, aiCosts.toEurRate); }
+        try { money = await currency.toBaseAmount(amount, req.body.currency, date, company.base_currency, aiCosts.toEurRate); }
         catch (e) { return res.status(502).json({ error: 'Cambio euro/dollaro non disponibile in questo momento. Riprova tra poco.' }); }
-        const result = await pool.query(
-            'INSERT INTO expenses (company_id, description, amount, category, date, notes, account, currency, amount_original, link) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) RETURNING *',
-            [companyId, description, money.eur, category, date, notes, account, money.currency, money.original, recurring.cleanLink(req.body.link)]
-        );
-        res.status(201).json(result.rows[0]);
+        const row = await withTx(async db => {
+            const result = await db.query(
+                'INSERT INTO expenses (company_id, description, amount, category, date, notes, account, currency, amount_original, link, fx_rate, fx_rate_date, fx_source) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13) RETURNING *',
+                [companyId, description, money.amount, category, date, notes, account, money.currency, money.original, recurring.cleanLink(req.body.link), money.fx_rate, money.fx_rate_date, money.fx_source]
+            );
+            await logChange(db, req, Number(companyId), 'expense', result.rows[0].id, 'create', null, result.rows[0]);
+            return result.rows[0];
+        });
+        res.status(201).json(row);
     } catch (error) {
         console.error('Errore create expense:', error);
         res.status(500).json({ error: 'Errore nella creazione spesa' });
@@ -841,38 +957,43 @@ app.put('/api/expenses/:id', authenticateToken, async (req, res) => {
     try {
         // Check ownership
         const check = await pool.query(
-            'SELECT e.id, e.currency FROM expenses e JOIN companies co ON e.company_id = co.id WHERE e.id = $1 AND co.user_id = $2',
+            'SELECT e.*, co.base_currency AS _base FROM expenses e JOIN companies co ON e.company_id = co.id WHERE e.id = $1 AND co.user_id = $2 AND e.deleted_at IS NULL',
             [id, req.user.id]
         );
         if (check.rows.length === 0) {
             return res.status(404).json({ error: 'Spesa non trovata' });
         }
+        const prev = check.rows[0];
 
         // La valuta cambia solo se la richiesta la porta: senza, la cifra è nella valuta che la spesa ha già.
         let money;
         try {
-            money = await currency.toEurAmount(amount, req.body.currency !== undefined ? req.body.currency : check.rows[0].currency, date, aiCosts.toEurRate);
+            money = await currency.toBaseAmount(amount, req.body.currency !== undefined ? req.body.currency : prev.currency, date, prev._base, aiCosts.toEurRate);
         } catch (e) { return res.status(502).json({ error: 'Cambio euro/dollaro non disponibile in questo momento. Riprova tra poco.' }); }
 
-        // Il conto cambia solo se la richiesta lo porta: una pagina vecchia che non lo manda non lo cancella.
-        const result = req.body.account !== undefined
-            ? await pool.query(
-                'UPDATE expenses SET description = $1, amount = $2, category = $3, date = $4, notes = $5, account = $6, currency = $7, amount_original = $8, updated_at = CURRENT_TIMESTAMP WHERE id = $9 RETURNING *',
-                [description, money.eur, category, date, notes, recurring.cleanAccount(req.body.account), money.currency, money.original, id])
-            : await pool.query(
-                'UPDATE expenses SET description = $1, amount = $2, category = $3, date = $4, notes = $5, currency = $6, amount_original = $7, updated_at = CURRENT_TIMESTAMP WHERE id = $8 RETURNING *',
-                [description, money.eur, category, date, notes, money.currency, money.original, id]);
-        let saved = result.rows[0];
-        // Il sito cambia solo se la richiesta lo porta; vuoto o non valido lo toglie.
-        if (req.body.link !== undefined) {
-            const linked = await pool.query('UPDATE expenses SET link = $1 WHERE id = $2 RETURNING *', [recurring.cleanLink(req.body.link), id]);
-            saved = linked.rows[0] || saved;
-        }
-        // Voce di una regola variabile: salvarla vuol dire confermare la cifra del mese.
-        try {
-            const done = await recurring.afterExpenseSaved(pool, saved);
-            if (done.confirmed) saved = Object.assign({}, saved, { amount_confirmed: true });
-        } catch (e) { console.error('Errore conferma voce variabile:', e.message); }
+        const saved = await withTx(async db => {
+            // Il conto cambia solo se la richiesta lo porta: una pagina vecchia che non lo manda non lo cancella.
+            const result = req.body.account !== undefined
+                ? await db.query(
+                    'UPDATE expenses SET description = $1, amount = $2, category = $3, date = $4, notes = $5, account = $6, currency = $7, amount_original = $8, fx_rate = $9, fx_rate_date = $10, fx_source = $11, updated_at = CURRENT_TIMESTAMP WHERE id = $12 RETURNING *',
+                    [description, money.amount, category, date, notes, recurring.cleanAccount(req.body.account), money.currency, money.original, money.fx_rate, money.fx_rate_date, money.fx_source, id])
+                : await db.query(
+                    'UPDATE expenses SET description = $1, amount = $2, category = $3, date = $4, notes = $5, currency = $6, amount_original = $7, fx_rate = $8, fx_rate_date = $9, fx_source = $10, updated_at = CURRENT_TIMESTAMP WHERE id = $11 RETURNING *',
+                    [description, money.amount, category, date, notes, money.currency, money.original, money.fx_rate, money.fx_rate_date, money.fx_source, id]);
+            let row = result.rows[0];
+            // Il sito cambia solo se la richiesta lo porta; vuoto o non valido lo toglie.
+            if (req.body.link !== undefined) {
+                const linked = await db.query('UPDATE expenses SET link = $1 WHERE id = $2 RETURNING *', [recurring.cleanLink(req.body.link), id]);
+                row = linked.rows[0] || row;
+            }
+            // Voce di una regola variabile: salvarla vuol dire confermare la cifra del mese.
+            try {
+                const done = await recurring.afterExpenseSaved(db, row);
+                if (done.confirmed) row = Object.assign({}, row, { amount_confirmed: true });
+            } catch (e) { console.error('Errore conferma voce variabile:', e.message); }
+            await logChange(db, req, prev.company_id, 'expense', prev.id, 'update', prev, row);
+            return row;
+        });
         res.json(saved);
     } catch (error) {
         console.error('Errore update expense:', error);
@@ -880,21 +1001,21 @@ app.put('/api/expenses/:id', authenticateToken, async (req, res) => {
     }
 });
 
-// Delete expense
+// Delete expense (cancellazione morbida: la riga resta, nascosta, e lo storico la ricorda)
 app.delete('/api/expenses/:id', authenticateToken, async (req, res) => {
     const { id } = req.params;
 
     try {
         // Check ownership
         const check = await pool.query(
-            'SELECT e.id FROM expenses e JOIN companies co ON e.company_id = co.id WHERE e.id = $1 AND co.user_id = $2',
+            'SELECT e.id FROM expenses e JOIN companies co ON e.company_id = co.id WHERE e.id = $1 AND co.user_id = $2 AND e.deleted_at IS NULL',
             [id, req.user.id]
         );
         if (check.rows.length === 0) {
             return res.status(404).json({ error: 'Spesa non trovata' });
         }
 
-        await pool.query('DELETE FROM expenses WHERE id = $1', [id]);
+        await withTx(db => softDeleteRows(db, req, 'expenses', 'expense', 'id = $1', [id]));
         res.json({ message: 'Spesa eliminata con successo' });
     } catch (error) {
         console.error('Errore delete expense:', error);
@@ -950,17 +1071,23 @@ app.post('/api/companies/:companyId/recurring', authenticateToken, async (req, r
     const link = recurring.cleanLink(req.body.link);
 
     try {
-        const check = await pool.query('SELECT id, name FROM companies WHERE id = $1 AND user_id = $2', [companyId, req.user.id]);
-        if (check.rows.length === 0) return res.status(404).json({ error: 'Azienda non trovata' });
+        const company = await ownCompanyRow(companyId, req.user.id);
+        if (!company) return res.status(404).json({ error: 'Azienda non trovata' });
 
-        const result = await pool.query(
-            `INSERT INTO recurring_rules (company_id, name, amount, category, frequency, day_of_month, start_period, end_period, account, cost_type, link, currency)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12) RETURNING *`,
-            [companyId, name.trim(), amount, category || null, freq, day, start, end, account, costType, link, currency.normalizeCurrency(req.body.currency)]
-        );
+        // Senza valuta nella richiesta, la regola è nella moneta base dell'azienda.
+        const ruleCurrency = currency.normalizeCurrency(req.body.currency, currency.normalizeCurrency(company.base_currency));
+        const row = await withTx(async db => {
+            const result = await db.query(
+                `INSERT INTO recurring_rules (company_id, name, amount, category, frequency, day_of_month, start_period, end_period, account, cost_type, link, currency)
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12) RETURNING *`,
+                [companyId, name.trim(), amount, category || null, freq, day, start, end, account, costType, link, ruleCurrency]
+            );
+            await logChange(db, req, Number(companyId), 'recurring_rule', result.rows[0].id, 'create', null, result.rows[0]);
+            return result.rows[0];
+        });
         // Materializza subito le voci dei mesi già dovuti, così compaiono senza aspettare
         try { await recurring.materialize(pool, companyId, new Date(), aiCosts.toEurRate); } catch (e) { console.error('Materializzazione post-create:', e.message); }
-        res.status(201).json(result.rows[0]);
+        res.status(201).json(row);
     } catch (error) {
         console.error('Errore create ricorrente:', error);
         res.status(500).json({ error: 'Errore nella creazione della regola' });
@@ -992,15 +1119,19 @@ app.put('/api/recurring/:id', authenticateToken, async (req, res) => {
         // Il link cambia solo se la richiesta lo porta; vuoto o non valido lo toglie.
         const link = req.body.link !== undefined ? recurring.cleanLink(req.body.link) : (rule.link || null);
 
-        const result = await pool.query(
-            `UPDATE recurring_rules SET name=$1, amount=$2, category=$3, frequency=$4, day_of_month=$5, end_period=$6,
-                    account=$7, cost_type=$8, link=$9, currency=$10, updated_at=CURRENT_TIMESTAMP
-             WHERE id=$11 RETURNING *`,
-            [name, amount, category, frequency, day, end, account, costType, link,
-             // Come l'importo, la valuta vale per i mesi nuovi; senza, resta quella di prima.
-             currency.normalizeCurrency(req.body.currency, currency.normalizeCurrency(rule.currency)), id]
-        );
-        res.json(result.rows[0]);
+        const row = await withTx(async db => {
+            const result = await db.query(
+                `UPDATE recurring_rules SET name=$1, amount=$2, category=$3, frequency=$4, day_of_month=$5, end_period=$6,
+                        account=$7, cost_type=$8, link=$9, currency=$10, updated_at=CURRENT_TIMESTAMP
+                 WHERE id=$11 RETURNING *`,
+                [name, amount, category, frequency, day, end, account, costType, link,
+                 // Come l'importo, la valuta vale per i mesi nuovi; senza, resta quella di prima.
+                 currency.normalizeCurrency(req.body.currency, currency.normalizeCurrency(rule.currency)), id]
+            );
+            await logChange(db, req, rule.company_id, 'recurring_rule', rule.id, 'update', rule, result.rows[0]);
+            return result.rows[0];
+        });
+        res.json(row);
     } catch (error) {
         console.error('Errore update ricorrente:', error);
         res.status(500).json({ error: 'Errore nell\'aggiornamento della regola' });
@@ -1015,27 +1146,35 @@ app.post('/api/recurring/:id/stop', authenticateToken, async (req, res) => {
         if (!rule) return res.status(404).json({ error: 'Regola non trovata' });
         const period = PERIOD_RE.test(req.body?.period) ? req.body.period : recurring.currentPeriod();
         const end = period < rule.start_period ? rule.start_period : period;
-        const result = await pool.query(
-            `UPDATE recurring_rules SET end_period=$1, updated_at=CURRENT_TIMESTAMP WHERE id=$2 RETURNING *`,
-            [end, id]
-        );
-        res.json(result.rows[0]);
+        const row = await withTx(async db => {
+            const result = await db.query(
+                `UPDATE recurring_rules SET end_period=$1, updated_at=CURRENT_TIMESTAMP WHERE id=$2 RETURNING *`,
+                [end, id]
+            );
+            await logChange(db, req, rule.company_id, 'recurring_rule', rule.id, 'update', rule, result.rows[0]);
+            return result.rows[0];
+        });
+        res.json(row);
     } catch (error) {
         console.error('Errore stop ricorrente:', error);
         res.status(500).json({ error: 'Errore nell\'interruzione della regola' });
     }
 });
 
-// Elimina una regola. Di default lo storico resta; con ?withHistory=true toglie anche le voci generate.
+// Elimina una regola. Di default lo storico resta; con ?withHistory=true toglie anche le voci generate
+// (cancellazione morbida: restano nel registro, nascoste). La regola stessa è nello storico delle modifiche.
 app.delete('/api/recurring/:id', authenticateToken, async (req, res) => {
     const { id } = req.params;
     try {
         const rule = await ownRecurringRule(id, req.user.id);
         if (!rule) return res.status(404).json({ error: 'Regola non trovata' });
-        if (req.query.withHistory === 'true') {
-            await pool.query(`DELETE FROM expenses WHERE company_id = $1 AND auto_source = $2`, [rule.company_id, `rule:${id}`]);
-        }
-        await pool.query('DELETE FROM recurring_rules WHERE id = $1', [id]);
+        await withTx(async db => {
+            if (req.query.withHistory === 'true') {
+                await softDeleteRows(db, req, 'expenses', 'expense', 'company_id = $1 AND auto_source = $2', [rule.company_id, `rule:${id}`]);
+            }
+            await db.query('DELETE FROM recurring_rules WHERE id = $1', [id]);
+            await logChange(db, req, rule.company_id, 'recurring_rule', rule.id, 'delete', rule, null);
+        });
         res.json({ message: 'Regola eliminata', historyRemoved: req.query.withHistory === 'true' });
     } catch (error) {
         console.error('Errore delete ricorrente:', error);
@@ -1092,7 +1231,7 @@ app.post('/api/companies/:companyId/reminders', authenticateToken, async (req, r
         // Verifica cross-tenant: la fattura collegata deve appartenere all'utente
         if (invoice_id) {
             const invCheck = await pool.query(
-                'SELECT i.id FROM invoices i JOIN companies co ON i.company_id = co.id WHERE i.id = $1 AND co.user_id = $2',
+                'SELECT i.id FROM invoices i JOIN companies co ON i.company_id = co.id WHERE i.id = $1 AND co.user_id = $2 AND i.deleted_at IS NULL',
                 [invoice_id, req.user.id]
             );
             if (invCheck.rows.length === 0) {
@@ -1324,9 +1463,9 @@ app.get('/api/companies/:companyId/expense-notes', authenticateToken, async (req
         const result = await pool.query(
             `SELECT n.*, COALESCE(r.cnt, 0)::int AS receipts_count
              FROM expense_notes n
-             LEFT JOIN (SELECT expense_note_id, COUNT(*) AS cnt FROM expense_note_receipts GROUP BY expense_note_id) r
+             LEFT JOIN (SELECT expense_note_id, COUNT(*) AS cnt FROM expense_note_receipts WHERE deleted_at IS NULL GROUP BY expense_note_id) r
                ON r.expense_note_id = n.id
-             WHERE n.company_id = $1
+             WHERE n.company_id = $1 AND n.deleted_at IS NULL
              ORDER BY n.created_at DESC`,
             [companyId]
         );
@@ -1346,11 +1485,15 @@ app.post('/api/companies/:companyId/expense-notes', authenticateToken, async (re
         if (check.rows.length === 0) {
             return res.status(404).json({ error: 'Azienda non trovata' });
         }
-        const result = await pool.query(
-            'INSERT INTO expense_notes (company_id, description, amount, action_type, customer_name, date, notes, completed) VALUES ($1, $2, $3, $4, $5, $6, $7, FALSE) RETURNING *',
-            [companyId, description, amount, action_type || 'reimburse', customer_name, date, notes]
-        );
-        res.status(201).json(result.rows[0]);
+        const row = await withTx(async db => {
+            const result = await db.query(
+                'INSERT INTO expense_notes (company_id, description, amount, action_type, customer_name, date, notes, completed) VALUES ($1, $2, $3, $4, $5, $6, $7, FALSE) RETURNING *',
+                [companyId, description, amount, action_type || 'reimburse', customer_name, date, notes]
+            );
+            await logChange(db, req, Number(companyId), 'expense_note', result.rows[0].id, 'create', null, result.rows[0]);
+            return result.rows[0];
+        });
+        res.status(201).json(row);
     } catch (error) {
         console.error('Errore create expense note:', error);
         res.status(500).json({ error: 'Errore nella creazione nota spesa' });
@@ -1363,30 +1506,33 @@ app.put('/api/expense-notes/:id', authenticateToken, async (req, res) => {
     const { description, amount, action_type, customer_name, date, notes, completed, invoice_id } = req.body;
     try {
         const check = await pool.query(
-            'SELECT n.id FROM expense_notes n JOIN companies co ON n.company_id = co.id WHERE n.id = $1 AND co.user_id = $2',
+            'SELECT n.* FROM expense_notes n JOIN companies co ON n.company_id = co.id WHERE n.id = $1 AND co.user_id = $2 AND n.deleted_at IS NULL',
             [id, req.user.id]
         );
         if (check.rows.length === 0) {
             return res.status(404).json({ error: 'Nota spesa non trovata' });
         }
+        const prev = check.rows[0];
         // Verifica cross-tenant: la fattura collegata deve appartenere all'utente
         if (invoice_id) {
             const invCheck = await pool.query(
-                'SELECT i.id FROM invoices i JOIN companies co ON i.company_id = co.id WHERE i.id = $1 AND co.user_id = $2',
+                'SELECT i.id FROM invoices i JOIN companies co ON i.company_id = co.id WHERE i.id = $1 AND co.user_id = $2 AND i.deleted_at IS NULL',
                 [invoice_id, req.user.id]
             );
             if (invCheck.rows.length === 0) {
                 return res.status(403).json({ error: 'Fattura non valida' });
             }
         }
-        const result = await pool.query(
-            'UPDATE expense_notes SET description = $1, amount = $2, action_type = $3, customer_name = $4, date = $5, notes = $6, completed = $7, invoice_id = $8, updated_at = CURRENT_TIMESTAMP WHERE id = $9 RETURNING *',
-            [description, amount, action_type, customer_name, date, notes, completed, invoice_id !== undefined ? invoice_id : null, id]
-        );
-        const note = result.rows[0];
-
-        // Sincronizza la voce di spesa automatica collegata alla nota
-        await syncReimbursementExpense(note);
+        const note = await withTx(async db => {
+            const result = await db.query(
+                'UPDATE expense_notes SET description = $1, amount = $2, action_type = $3, customer_name = $4, date = $5, notes = $6, completed = $7, invoice_id = $8, updated_at = CURRENT_TIMESTAMP WHERE id = $9 RETURNING *',
+                [description, amount, action_type, customer_name, date, notes, completed, invoice_id !== undefined ? invoice_id : null, id]
+            );
+            await logChange(db, req, prev.company_id, 'expense_note', prev.id, 'update', prev, result.rows[0]);
+            // Sincronizza la voce di spesa automatica collegata alla nota
+            await syncReimbursementExpense(db, req, result.rows[0]);
+            return result.rows[0];
+        });
 
         res.json(note);
     } catch (error) {
@@ -1395,32 +1541,41 @@ app.put('/api/expense-notes/:id', authenticateToken, async (req, res) => {
     }
 });
 
-// Crea/aggiorna/elimina la voce di spesa automatica per una nota fatturata
-async function syncReimbursementExpense(note) {
+// Crea/aggiorna/elimina la voce di spesa automatica per una nota fatturata.
+// Gira dentro la transazione della nota; un errore qui non blocca il salvataggio della nota (come prima).
+async function syncReimbursementExpense(db, req, note) {
     try {
+        await db.query('SAVEPOINT sync_reimbursement');
         if (note.completed && note.action_type === 'invoice' && note.invoice_id) {
             // Scope alla company della nota: evita di leggere il numero fattura di un altro tenant
-            const invRes = await pool.query('SELECT invoice_number FROM invoices WHERE id = $1 AND company_id = $2', [note.invoice_id, note.company_id]);
+            const invRes = await db.query('SELECT invoice_number FROM invoices WHERE id = $1 AND company_id = $2 AND deleted_at IS NULL', [note.invoice_id, note.company_id]);
             const invNum = invRes.rows[0] ? invRes.rows[0].invoice_number : note.invoice_id;
             const desc = ('Spese rimborsate Fatt. #' + invNum + ' - ' + note.description).substring(0, 255);
             const expDate = note.date || new Date();
-            const existing = await pool.query('SELECT id FROM expenses WHERE expense_note_id = $1', [note.id]);
+            const existing = await db.query('SELECT * FROM expenses WHERE expense_note_id = $1 AND deleted_at IS NULL', [note.id]);
             if (existing.rows.length) {
-                await pool.query(
-                    'UPDATE expenses SET description = $1, amount = $2, category = $3, date = $4, updated_at = CURRENT_TIMESTAMP WHERE expense_note_id = $5',
+                const upd = await db.query(
+                    'UPDATE expenses SET description = $1, amount = $2, category = $3, date = $4, updated_at = CURRENT_TIMESTAMP WHERE expense_note_id = $5 AND deleted_at IS NULL RETURNING *',
                     [desc, note.amount, 'Rimborso fatturato', expDate, note.id]
                 );
+                for (const row of upd.rows) {
+                    const before = existing.rows.find(e => e.id === row.id);
+                    await logChange(db, req, note.company_id, 'expense', row.id, 'update', before, row);
+                }
             } else {
-                await pool.query(
-                    'INSERT INTO expenses (company_id, description, amount, category, date, expense_note_id) VALUES ($1, $2, $3, $4, $5, $6)',
+                const ins = await db.query(
+                    'INSERT INTO expenses (company_id, description, amount, category, date, expense_note_id) VALUES ($1, $2, $3, $4, $5, $6) RETURNING *',
                     [note.company_id, desc, note.amount, 'Rimborso fatturato', expDate, note.id]
                 );
+                await logChange(db, req, note.company_id, 'expense', ins.rows[0].id, 'create', null, ins.rows[0]);
             }
         } else {
             // Non più fatturata: rimuovi la spesa collegata se esiste
-            await pool.query('DELETE FROM expenses WHERE expense_note_id = $1', [note.id]);
+            await softDeleteRows(db, req, 'expenses', 'expense', 'expense_note_id = $1', [note.id]);
         }
+        await db.query('RELEASE SAVEPOINT sync_reimbursement');
     } catch (e) {
+        try { await db.query('ROLLBACK TO SAVEPOINT sync_reimbursement'); } catch (_) { /* transazione già chiusa */ }
         console.error('Errore sync spesa rimborso:', e.message);
     }
 }
@@ -1430,13 +1585,17 @@ app.delete('/api/expense-notes/:id', authenticateToken, async (req, res) => {
     const { id } = req.params;
     try {
         const check = await pool.query(
-            'SELECT n.id FROM expense_notes n JOIN companies co ON n.company_id = co.id WHERE n.id = $1 AND co.user_id = $2',
+            'SELECT n.id FROM expense_notes n JOIN companies co ON n.company_id = co.id WHERE n.id = $1 AND co.user_id = $2 AND n.deleted_at IS NULL',
             [id, req.user.id]
         );
         if (check.rows.length === 0) {
             return res.status(404).json({ error: 'Nota spesa non trovata' });
         }
-        await pool.query('DELETE FROM expense_notes WHERE id = $1', [id]);
+        // Cancellazione morbida: prima la spesa-rimborso collegata, poi la nota. Le ricevute restano archiviate.
+        await withTx(async db => {
+            await softDeleteRows(db, req, 'expenses', 'expense', 'expense_note_id = $1', [id]);
+            await softDeleteRows(db, req, 'expense_notes', 'expense_note', 'id = $1', [id]);
+        });
         res.json({ message: 'Nota spesa eliminata con successo' });
     } catch (error) {
         console.error('Errore delete expense note:', error);
@@ -1449,7 +1608,7 @@ app.delete('/api/expense-notes/:id', authenticateToken, async (req, res) => {
 // Helper: verify expense note belongs to authenticated user
 async function checkNoteOwnership(noteId, userId) {
     const r = await pool.query(
-        'SELECT n.id FROM expense_notes n JOIN companies co ON n.company_id = co.id WHERE n.id = $1 AND co.user_id = $2',
+        'SELECT n.id FROM expense_notes n JOIN companies co ON n.company_id = co.id WHERE n.id = $1 AND co.user_id = $2 AND n.deleted_at IS NULL',
         [noteId, userId]
     );
     return r.rows.length > 0;
@@ -1463,7 +1622,7 @@ app.get('/api/expense-notes/:id/receipts', authenticateToken, async (req, res) =
             return res.status(404).json({ error: 'Nota spesa non trovata' });
         }
         const result = await pool.query(
-            'SELECT id, filename, mime_type, size_bytes, created_at FROM expense_note_receipts WHERE expense_note_id = $1 ORDER BY created_at ASC',
+            'SELECT id, filename, mime_type, size_bytes, created_at FROM expense_note_receipts WHERE expense_note_id = $1 AND deleted_at IS NULL ORDER BY created_at ASC',
             [id]
         );
         res.json(result.rows);
@@ -1485,14 +1644,22 @@ app.post('/api/expense-notes/:id/receipts', authenticateToken, (req, res) => {
             if (!req.files || req.files.length === 0) {
                 return res.status(400).json({ error: 'Nessun file caricato' });
             }
-            const inserted = [];
-            for (const f of req.files) {
-                const r = await pool.query(
-                    'INSERT INTO expense_note_receipts (expense_note_id, filename, mime_type, size_bytes, file_data) VALUES ($1, $2, $3, $4, $5) RETURNING id, filename, mime_type, size_bytes, created_at',
-                    [id, f.originalname, f.mimetype, f.size, f.buffer]
-                );
-                inserted.push(r.rows[0]);
-            }
+            const note = await pool.query('SELECT company_id FROM expense_notes WHERE id = $1', [id]);
+            const companyId = note.rows[0].company_id;
+            const inserted = await withTx(async db => {
+                const out = [];
+                for (const f of req.files) {
+                    const r = await db.query(
+                        'INSERT INTO expense_note_receipts (expense_note_id, filename, mime_type, size_bytes, file_data) VALUES ($1, $2, $3, $4, $5) RETURNING id, filename, mime_type, size_bytes, created_at',
+                        [id, f.originalname, f.mimetype, f.size, f.buffer]
+                    );
+                    // Nel registro va l'impronta del file (SHA-256), non il file: prova che non è stato cambiato.
+                    await logChange(db, req, companyId, 'receipt', r.rows[0].id, 'create', null,
+                        Object.assign({}, r.rows[0], { expense_note_id: Number(id), sha256: crypto.createHash('sha256').update(f.buffer).digest('hex') }));
+                    out.push(r.rows[0]);
+                }
+                return out;
+            });
             res.status(201).json(inserted);
         } catch (error) {
             console.error('Errore upload receipts:', error);
@@ -1506,7 +1673,7 @@ app.get('/api/invoices/:invoiceId/receipts', authenticateToken, async (req, res)
     const { invoiceId } = req.params;
     try {
         const check = await pool.query(
-            'SELECT i.id FROM invoices i JOIN companies co ON i.company_id = co.id WHERE i.id = $1 AND co.user_id = $2',
+            'SELECT i.id FROM invoices i JOIN companies co ON i.company_id = co.id WHERE i.id = $1 AND co.user_id = $2 AND i.deleted_at IS NULL',
             [invoiceId, req.user.id]
         );
         if (check.rows.length === 0) {
@@ -1516,7 +1683,7 @@ app.get('/api/invoices/:invoiceId/receipts', authenticateToken, async (req, res)
             `SELECT r.id, r.filename, r.mime_type, r.size_bytes, n.description AS note_description
              FROM expense_note_receipts r
              JOIN expense_notes n ON r.expense_note_id = n.id
-             WHERE n.invoice_id = $1
+             WHERE n.invoice_id = $1 AND r.deleted_at IS NULL AND n.deleted_at IS NULL
              ORDER BY r.created_at ASC`,
             [invoiceId]
         );
@@ -1536,7 +1703,7 @@ app.get('/api/receipts/:receiptId', authenticateToken, async (req, res) => {
              FROM expense_note_receipts r
              JOIN expense_notes n ON r.expense_note_id = n.id
              JOIN companies co ON n.company_id = co.id
-             WHERE r.id = $1 AND co.user_id = $2`,
+             WHERE r.id = $1 AND co.user_id = $2 AND r.deleted_at IS NULL AND n.deleted_at IS NULL`,
             [receiptId, req.user.id]
         );
         if (r.rows.length === 0) {
@@ -1560,16 +1727,17 @@ app.delete('/api/receipts/:receiptId', authenticateToken, async (req, res) => {
     const { receiptId } = req.params;
     try {
         const r = await pool.query(
-            `SELECT r.id FROM expense_note_receipts r
+            `SELECT r.id, n.company_id FROM expense_note_receipts r
              JOIN expense_notes n ON r.expense_note_id = n.id
              JOIN companies co ON n.company_id = co.id
-             WHERE r.id = $1 AND co.user_id = $2`,
+             WHERE r.id = $1 AND co.user_id = $2 AND r.deleted_at IS NULL AND n.deleted_at IS NULL`,
             [receiptId, req.user.id]
         );
         if (r.rows.length === 0) {
             return res.status(404).json({ error: 'Ricevuta non trovata' });
         }
-        await pool.query('DELETE FROM expense_note_receipts WHERE id = $1', [receiptId]);
+        // Cancellazione morbida: il file resta archiviato, nascosto.
+        await withTx(db => softDeleteRows(db, req, 'expense_note_receipts', 'receipt', 'id = $1', [receiptId], { companyId: r.rows[0].company_id }));
         res.json({ message: 'Ricevuta eliminata' });
     } catch (error) {
         console.error('Errore delete receipt:', error);
@@ -1822,6 +1990,268 @@ app.get('/api/export/withdrawals', async (req, res) => {
     }
 });
 
+// ===== Registro movimenti Wise e operazioni col proprietario (wise-ledger.js) =====
+// Solo per le aziende con la conformità accesa e un loro Wise. Scaling Catalyst (conformità spenta) non ne vede niente.
+// Il Wise di un'azienda è SOLO il suo: WISE_API_TOKEN_<id> (e WISE_PROFILE_ID_<id>) su Render. Il token «generale»
+// vale qui soltanto per l'azienda indicata in WISE_COMPANY_ID: una azienda nuova non lo eredita mai.
+const LEDGER_SYNC_EVERY_MS = 10 * 60 * 1000; // lettura automatica: al massimo ogni 10 minuti
+const LEDGER_MANUAL_MIN_MS = 30 * 1000;      // tasto «Sincronizza»: non più di una volta ogni 30 secondi
+const ledgerSync = new Map(); // uno stato per azienda: ognuna ha il suo Wise
+
+function ledgerWiseEnv(companyId) {
+    return wise.envForCompany(process.env, companyId, parseInt(process.env.WISE_COMPANY_ID, 10) === Number(companyId));
+}
+
+// Controlla azienda (è dell'utente) e conformità. Ritorna la riga dell'azienda o risponde e ritorna null.
+async function ledgerCompany(req, res) {
+    const company = await ownCompanyRow(req.params.companyId, req.user.id);
+    if (!company) { res.status(404).json({ error: 'Azienda non trovata' }); return null; }
+    if (!company.compliance_enabled) { res.status(404).json({ error: NOT_FOR_COMPANY }); return null; }
+    return company;
+}
+
+async function fiscalYearEndOf(companyId) {
+    const row = await taxProfile.get(pool, companyId);
+    return (row && row.fiscal_year_end) || '12-31';
+}
+
+async function runLedgerSync(company, { force } = {}) {
+    const env = ledgerWiseEnv(company.id);
+    if (!env) return { added: 0, skipped: 0, error: 'Wise non è collegato a questa azienda.' };
+    const state = ledgerSync.get(String(company.id)) || { at: 0, running: null, result: null };
+    ledgerSync.set(String(company.id), state);
+    if (state.running) return state.running;
+    const wait = force ? LEDGER_MANUAL_MIN_MS : LEDGER_SYNC_EVERY_MS;
+    // Letto da poco: si risponde con l'esito dell'ultima lettura, senza dire che ha aggiunto altro adesso.
+    if (state.result && Date.now() - state.at < wait) return { ...state.result, added: 0, cached: true };
+    state.running = wiseLedger.sync(pool, wise.clientFromEnv(env), company.id, company.base_currency || 'USD', aiCosts.toEurRate)
+        .then(async result => {
+            state.result = result; state.at = Date.now();
+            if (result.added > 0) {
+                await audit.record(pool, { companyId: company.id, actor: 'wise-sync', entity: 'wise_movement', action: 'create', after: { imported: result.added } })
+                    .catch(e => console.error('Registro Wise: storico:', e.message));
+            }
+            if (result.error) console.warn(`[wise-ledger] azienda ${company.id}: ${result.error}`);
+            return result;
+        })
+        .finally(() => { state.running = null; });
+    return state.running;
+}
+
+function ledgerSyncInfo(companyId) {
+    const s = ledgerSync.get(String(companyId));
+    return s && s.result ? { at: new Date(s.at).toISOString(), added: s.result.added, skipped: s.result.skipped, error: s.result.error } : null;
+}
+
+// Lo stato della pagina: c'è un Wise collegato? Se no, cosa serve.
+app.get('/api/companies/:companyId/wise-ledger/status', authenticateToken, async (req, res) => {
+    try {
+        const company = await ledgerCompany(req, res);
+        if (!company) return;
+        const connected = !!ledgerWiseEnv(company.id);
+        const base = company.base_currency || 'USD';
+        const fye = await fiscalYearEndOf(company.id);
+        if (!connected) {
+            return res.json({
+                available: false, reason: 'no_wise', company_name: company.name, base_currency: base,
+                needs: { token_var: `WISE_API_TOKEN_${company.id}`, profile_var: `WISE_PROFILE_ID_${company.id}` },
+            });
+        }
+        runLedgerSync(company).catch(e => console.error('Registro Wise: lettura:', e.message));
+        const info = await wiseLedger.lastMovementInfo(pool, company.id);
+        res.json({
+            available: true, base_currency: base, fiscal_year_end: fye, current_year: wiseLedger.currentFiscalYear(fye),
+            years: await wiseLedger.fiscalYears(pool, company.id, fye), count: info.count, last_imported_at: info.last_imported_at,
+            sync: ledgerSyncInfo(company.id),
+            classes: wiseLedger.CLASS_KEYS.map(k => ({ key: k, label: wiseLedger.CLASSES[k].label, direction: wiseLedger.CLASSES[k].direction, owner: wiseLedger.CLASSES[k].owner })),
+        });
+    } catch (error) {
+        console.error('Errore stato registro Wise:', error.message);
+        res.status(500).json({ error: 'Errore nel controllo del registro Wise' });
+    }
+});
+
+// Il tasto «Sincronizza». Se Wise rifiuta, 502 con il motivo in italiano (mai 401/403: butterebbero fuori dall'app).
+app.post('/api/companies/:companyId/wise-ledger/sync', authenticateToken, async (req, res) => {
+    try {
+        const company = await ledgerCompany(req, res);
+        if (!company) return;
+        if (!ledgerWiseEnv(company.id)) return res.status(400).json(NOT_WISE_COMPANY);
+        const result = await runLedgerSync(company, { force: true });
+        if (result.error) return res.status(502).json({ error: result.error, added: result.added });
+        res.json({ added: result.added, skipped: result.skipped });
+    } catch (error) {
+        console.error('Errore sincronizzazione Wise:', error.message);
+        res.status(500).json({ error: 'Errore nella lettura dei movimenti di Wise' });
+    }
+});
+
+app.get('/api/companies/:companyId/wise-ledger/movements', authenticateToken, async (req, res) => {
+    try {
+        const company = await ledgerCompany(req, res);
+        if (!company) return;
+        const fye = await fiscalYearEndOf(company.id);
+        const year = parseInt(req.query.year, 10);
+        const range = Number.isFinite(year) && year > 1990 && year < 2200 ? wiseLedger.fiscalYearRange(fye, year) : null;
+        const data = await wiseLedger.listMovements(pool, company.id, {
+            range, unclassified: req.query.unclassified === '1' || req.query.unclassified === 'true',
+            limit: req.query.limit, offset: req.query.offset,
+        });
+        res.json({ base_currency: company.base_currency || 'USD', range, ...data });
+    } catch (error) {
+        console.error('Errore movimenti Wise:', error.message);
+        res.status(500).json({ error: 'Errore nel recupero dei movimenti' });
+    }
+});
+
+// Assegna (o toglie, con class: null) il tipo di un movimento. Il movimento in sé non cambia mai.
+app.put('/api/companies/:companyId/wise-ledger/movements/:id/classify', authenticateToken, async (req, res) => {
+    try {
+        const company = await ledgerCompany(req, res);
+        if (!company) return;
+        const id = parseInt(req.params.id, 10);
+        const key = req.body && req.body.class != null && req.body.class !== '' ? String(req.body.class) : null;
+        const saved = await withTx(async db => {
+            const before = await wiseLedger.getMovement(db, company.id, id, true);
+            if (!before) return { status: 404, error: 'Movimento non trovato' };
+            const problem = wiseLedger.classifyProblem(before, key);
+            if (problem) return { status: 400, error: problem };
+            if ((before.class || null) === key) return { row: before };
+            if (key == null) await db.query('DELETE FROM wise_movement_class WHERE movement_id = $1 AND company_id = $2', [id, company.id]);
+            else await db.query(
+                `INSERT INTO wise_movement_class (movement_id, company_id, class, updated_by) VALUES ($1, $2, $3, $4)
+                 ON CONFLICT (movement_id) DO UPDATE SET class = EXCLUDED.class, updated_by = EXCLUDED.updated_by, updated_at = CURRENT_TIMESTAMP`,
+                [id, company.id, key, req.user.id]);
+            const after = await wiseLedger.getMovement(db, company.id, id);
+            await logChange(db, req, company.id, 'wise_movement', id, 'update',
+                { wise_id: before.wise_id, class: before.class || null }, { wise_id: after.wise_id, class: after.class || null });
+            return { row: after };
+        });
+        if (saved.error) return res.status(saved.status).json({ error: saved.error });
+        const names = await wiseLedger.ownerNameSet(pool, company.id);
+        res.json(wiseLedger.publicRow(saved.row, names.set));
+    } catch (error) {
+        console.error('Errore classificazione Wise:', error.message);
+        res.status(500).json({ error: 'Errore nel salvataggio del tipo' });
+    }
+});
+
+app.get('/api/companies/:companyId/wise-ledger/owner-names', authenticateToken, async (req, res) => {
+    try {
+        const company = await ledgerCompany(req, res);
+        if (!company) return;
+        res.json({ names: (await wiseLedger.ownerNameSet(pool, company.id)).rows.map(r => ({ id: r.id, name: r.name })) });
+    } catch (error) {
+        console.error('Errore nomi proprietario:', error.message);
+        res.status(500).json({ error: 'Errore nel recupero dei nomi' });
+    }
+});
+
+// Marca un nome come «Proprietario»: da quel momento entrate da lui = conferimenti, uscite verso di lui = distribuzioni.
+app.post('/api/companies/:companyId/wise-ledger/owner-names', authenticateToken, async (req, res) => {
+    try {
+        const company = await ledgerCompany(req, res);
+        if (!company) return;
+        const name = String((req.body && req.body.name) || '').trim().slice(0, 255);
+        const key = wiseLedger.normName(name);
+        if (!key) return res.status(400).json({ error: 'Scrivi il nome del proprietario.' });
+        const made = await withTx(async db => {
+            const r = await db.query(
+                `INSERT INTO wise_owner_names (company_id, name_key, name, created_by) VALUES ($1, $2, $3, $4)
+                 ON CONFLICT (company_id, name_key) DO NOTHING RETURNING id, name`, [company.id, key, name, req.user.id]);
+            if (!r.rows[0]) return null;
+            await logChange(db, req, company.id, 'wise_owner_name', r.rows[0].id, 'create', null, { name });
+            return r.rows[0];
+        });
+        res.status(made ? 201 : 200).json({ created: !!made, names: (await wiseLedger.ownerNameSet(pool, company.id)).rows.map(r => ({ id: r.id, name: r.name })) });
+    } catch (error) {
+        console.error('Errore nome proprietario:', error.message);
+        res.status(500).json({ error: 'Errore nel salvataggio del nome' });
+    }
+});
+
+app.delete('/api/companies/:companyId/wise-ledger/owner-names/:id', authenticateToken, async (req, res) => {
+    try {
+        const company = await ledgerCompany(req, res);
+        if (!company) return;
+        const gone = await withTx(async db => {
+            const r = await db.query('DELETE FROM wise_owner_names WHERE id = $1 AND company_id = $2 RETURNING id, name', [parseInt(req.params.id, 10), company.id]);
+            if (!r.rows[0]) return null;
+            await logChange(db, req, company.id, 'wise_owner_name', r.rows[0].id, 'delete', { name: r.rows[0].name }, null);
+            return r.rows[0];
+        });
+        if (!gone) return res.status(404).json({ error: 'Nome non trovato' });
+        res.json({ names: (await wiseLedger.ownerNameSet(pool, company.id)).rows.map(r => ({ id: r.id, name: r.name })) });
+    } catch (error) {
+        console.error('Errore cancellazione nome proprietario:', error.message);
+        res.status(500).json({ error: 'Errore nella rimozione del nome' });
+    }
+});
+
+// Il registro delle operazioni col proprietario per anno fiscale (sola lettura): parti IV e V del Form 5472.
+app.get('/api/companies/:companyId/wise-ledger/owner-register', authenticateToken, async (req, res) => {
+    try {
+        const company = await ledgerCompany(req, res);
+        if (!company) return;
+        const fye = await fiscalYearEndOf(company.id);
+        const year = req.query.year == null ? wiseLedger.currentFiscalYear(fye) : parseInt(req.query.year, 10);
+        if (!Number.isFinite(year) || year < 1990 || year > 2200) return res.status(400).json({ error: 'Anno non valido.' });
+        res.json(await wiseLedger.registerFor(pool, company.id, company.base_currency || 'USD', fye, year));
+    } catch (error) {
+        console.error('Errore registro proprietario:', error.message);
+        res.status(500).json({ error: 'Errore nel calcolo del registro' });
+    }
+});
+
+// Pacchetto 5472: tutti i dati dell'anno per compilare a mano Form 5472 e 1120 pro forma (sola lettura).
+// Stessa guardia delle rotte Wise: azienda dell'utente e conformità accesa, altrimenti 404.
+app.get('/api/companies/:companyId/form-5472-pack', authenticateToken, async (req, res) => {
+    try {
+        const company = await ledgerCompany(req, res);
+        if (!company) return;
+        const meta = await form5472Pack.yearsFor(pool, company);
+        const year = req.query.year == null ? meta.current_year : parseInt(req.query.year, 10);
+        if (!Number.isFinite(year) || year < 1990 || year > 2200) return res.status(400).json({ error: 'Anno non valido.' });
+        const pack = await form5472Pack.packFor(pool, company, year);
+        res.json(Object.assign(pack, { years: meta.years.includes(year) ? meta.years : [...meta.years, year].sort((a, b) => b - a), current_year: meta.current_year }));
+    } catch (error) {
+        console.error('Errore pacchetto 5472:', error.message);
+        res.status(500).json({ error: 'Errore nel calcolo del pacchetto 5472' });
+    }
+});
+
+// Saldo iniziale, saldo finale e interessi dei prestiti del proprietario per un anno fiscale: si scrivono a mano.
+app.put('/api/companies/:companyId/wise-ledger/owner-loans/:year', authenticateToken, async (req, res) => {
+    try {
+        const company = await ledgerCompany(req, res);
+        if (!company) return;
+        const year = parseInt(req.params.year, 10);
+        if (!Number.isFinite(year) || year < 1990 || year > 2200) return res.status(400).json({ error: 'Anno non valido.' });
+        const b = req.body || {};
+        const vals = {};
+        for (const [field, label] of [['opening_balance', 'saldo iniziale'], ['closing_balance', 'saldo finale'], ['interest', 'interessi']]) {
+            const c = wiseLedger.cleanMoney(b[field]);
+            if (c.error) return res.status(400).json({ error: `Il ${label}: importo non valido.` });
+            vals[field] = c.value;
+        }
+        await withTx(async db => {
+            const before = (await db.query('SELECT * FROM owner_loan_balances WHERE company_id = $1 AND fiscal_year = $2 FOR UPDATE', [company.id, year])).rows[0] || null;
+            const r = await db.query(
+                `INSERT INTO owner_loan_balances (company_id, fiscal_year, opening_balance, closing_balance, interest, updated_by)
+                 VALUES ($1, $2, $3, $4, $5, $6)
+                 ON CONFLICT (company_id, fiscal_year) DO UPDATE SET opening_balance = EXCLUDED.opening_balance,
+                    closing_balance = EXCLUDED.closing_balance, interest = EXCLUDED.interest, updated_by = EXCLUDED.updated_by, updated_at = CURRENT_TIMESTAMP
+                 RETURNING *`, [company.id, year, vals.opening_balance, vals.closing_balance, vals.interest, req.user.id]);
+            await logChange(db, req, company.id, 'owner_loan', r.rows[0].id, before ? 'update' : 'create', before, r.rows[0]);
+        });
+        const fye = await fiscalYearEndOf(company.id);
+        res.json(await wiseLedger.registerFor(pool, company.id, company.base_currency || 'USD', fye, year));
+    } catch (error) {
+        console.error('Errore saldi prestiti:', error.message);
+        res.status(500).json({ error: 'Errore nel salvataggio dei saldi' });
+    }
+});
+
 // Cambia conto a spese e ricorrenti in blocco (es. «tutto su Wise»). Vale anche per lo storico.
 // Body: { to, from } oppure { to, all: true }. Senza `from` si spostano quelle senza conto.
 app.post('/api/companies/:companyId/accounts/move', authenticateToken, async (req, res) => {
@@ -1832,10 +2262,14 @@ app.post('/api/companies/:companyId/accounts/move', authenticateToken, async (re
         if (plan.error) return res.status(400).json({ error: plan.error });
         const where = recurring.accountMoveWhere(plan.from, 3);
         const args = [companyId, plan.to, ...where.params];
-        const sql = table => `UPDATE ${table} SET account = $2, updated_at = CURRENT_TIMESTAMP
-                              WHERE company_id = $1 AND ${where.sql} AND account IS DISTINCT FROM $2`;
-        const exp = await pool.query(sql('expenses'), args);
-        const rules = await pool.query(sql('recurring_rules'), args);
+        const sql = (table, extra = '') => `UPDATE ${table} SET account = $2, updated_at = CURRENT_TIMESTAMP
+                              WHERE company_id = $1 AND ${where.sql} AND account IS DISTINCT FROM $2${extra}`;
+        const { exp, rules } = await withTx(async db => {
+            const e = await db.query(sql('expenses', ' AND deleted_at IS NULL'), args);
+            const r = await db.query(sql('recurring_rules'), args);
+            await logChange(db, req, Number(companyId), 'account_move', null, 'update', { from: plan.from }, { to: plan.to, expenses: e.rowCount, rules: r.rowCount });
+            return { exp: e, rules: r };
+        });
         res.json({ expenses: exp.rowCount, rules: rules.rowCount, to: plan.to });
     } catch (error) {
         console.error('Errore cambio conto:', error.message);
@@ -2107,6 +2541,99 @@ app.post('/api/companies/:companyId/email/send', authenticateToken, async (req, 
     }
 });
 
+// ============= ANAGRAFICA FISCALE (Form 5472 / 1120) =============
+
+// Dati fiscali, storico e moneta base scelta valgono per Oakstone e per le aziende nuove, non per Scaling Catalyst.
+const NOT_FOR_COMPANY = 'Funzione non attiva per questa azienda';
+
+function taxProfileReply(company, row) {
+    return {
+        exists: !!row,
+        base_currency: company.base_currency || 'EUR',
+        profile: row ? taxProfile.present(row) : taxProfile.prefill(company)
+    };
+}
+
+app.get('/api/companies/:companyId/tax-profile', authenticateToken, async (req, res) => {
+    try {
+        const company = await ownCompanyRow(req.params.companyId, req.user.id);
+        if (!company) return res.status(404).json({ error: 'Azienda non trovata' });
+        if (!company.compliance_enabled) return res.status(404).json({ error: NOT_FOR_COMPANY });
+        res.json(taxProfileReply(company, await taxProfile.get(pool, company.id)));
+    } catch (error) {
+        console.error('Errore get tax profile:', error);
+        res.status(500).json({ error: 'Errore nel recupero dell\'anagrafica fiscale' });
+    }
+});
+
+app.put('/api/companies/:companyId/tax-profile', authenticateToken, async (req, res) => {
+    try {
+        const company = await ownCompanyRow(req.params.companyId, req.user.id);
+        if (!company) return res.status(404).json({ error: 'Azienda non trovata' });
+        if (!company.compliance_enabled) return res.status(404).json({ error: NOT_FOR_COMPANY });
+        const existing = await taxProfile.get(pool, company.id);
+        const { values, errors } = taxProfile.clean(req.body, existing ? taxProfile.present(existing) : taxProfile.prefill(company));
+        if (errors.length) return res.status(400).json({ error: errors[0], errors });
+        const saved = await withTx(async db => {
+            const row = await taxProfile.save(db, company.id, req.user.id, values);
+            await logChange(db, req, company.id, 'tax_profile', company.id, existing ? 'update' : 'create',
+                existing ? taxProfile.present(existing) : null, taxProfile.present(row));
+            return row;
+        });
+        res.json(taxProfileReply(company, saved));
+    } catch (error) {
+        console.error('Errore put tax profile:', error);
+        res.status(500).json({ error: 'Errore nel salvataggio dell\'anagrafica fiscale' });
+    }
+});
+
+// La moneta base si sceglie quando l'azienda è ancora vuota: con spese, regole o fatture già scritte
+// cambiarla falserebbe le cifre del registro.
+app.put('/api/companies/:companyId/base-currency', authenticateToken, async (req, res) => {
+    try {
+        const company = await ownCompanyRow(req.params.companyId, req.user.id);
+        if (!company) return res.status(404).json({ error: 'Azienda non trovata' });
+        if (!company.compliance_enabled) return res.status(403).json({ error: NOT_FOR_COMPANY });
+        const wanted = String(req.body && req.body.base_currency || '').toUpperCase();
+        if (!currency.SUPPORTED.includes(wanted)) return res.status(400).json({ error: 'Moneta non supportata' });
+        if (wanted === company.base_currency) return res.json(company);
+        const used = await pool.query(
+            `SELECT (SELECT COUNT(*) FROM expenses WHERE company_id = $1)::int AS expenses,
+                    (SELECT COUNT(*) FROM recurring_rules WHERE company_id = $1)::int AS rules,
+                    (SELECT COUNT(*) FROM invoices WHERE company_id = $1)::int AS invoices`,
+            [company.id]
+        );
+        const u = used.rows[0];
+        if (u.expenses + u.rules + u.invoices > 0) {
+            return res.status(409).json({ error: 'Questa azienda ha già spese o fatture: la moneta base non si cambia più.' });
+        }
+        const row = await withTx(async db => {
+            const r = await db.query('UPDATE companies SET base_currency = $1, updated_at = CURRENT_TIMESTAMP WHERE id = $2 RETURNING *', [wanted, company.id]);
+            await logChange(db, req, company.id, 'company', company.id, 'update', company, r.rows[0]);
+            return r.rows[0];
+        });
+        res.json(row);
+    } catch (error) {
+        console.error('Errore base currency:', error);
+        res.status(500).json({ error: 'Errore nel cambio della moneta base' });
+    }
+});
+
+// ============= STORICO (Activity) =============
+// Sola lettura. ?limit=100 (max 500), ?before=<id> per sfogliare indietro, ?entity=expense|invoice|…
+app.get('/api/companies/:companyId/audit', authenticateToken, async (req, res) => {
+    try {
+        const company = await ownCompanyRow(req.params.companyId, req.user.id);
+        if (!company) return res.status(404).json({ error: 'Azienda non trovata' });
+        if (!company.compliance_enabled) return res.status(404).json({ error: NOT_FOR_COMPANY });
+        const rows = await audit.list(pool, req.params.companyId, { limit: req.query.limit, beforeId: req.query.before, entity: req.query.entity });
+        res.json(rows);
+    } catch (error) {
+        console.error('Errore get audit:', error);
+        res.status(500).json({ error: 'Errore nel recupero dello storico' });
+    }
+});
+
 // Health check
 app.get('/api/health', (req, res) => {
     res.json({ status: 'OK', timestamp: new Date().toISOString() });
@@ -2224,8 +2751,7 @@ async function runMigrations() {
     try {
         await pool.query(`ALTER TABLE expenses ADD COLUMN IF NOT EXISTS auto_source VARCHAR(50)`);
         await pool.query(`ALTER TABLE expenses ADD COLUMN IF NOT EXISTS auto_period VARCHAR(7)`);
-        await pool.query(`CREATE UNIQUE INDEX IF NOT EXISTS idx_expenses_auto
-            ON expenses(company_id, auto_source, auto_period) WHERE auto_source IS NOT NULL`);
+        // L'indice unico (company_id, auto_source, auto_period) lo crea M24, che ignora le righe cancellate.
         results.push('M8: expenses.auto_source/auto_period added ✅');
     } catch (e) { results.push('M8 skipped: ' + e.message); }
 
@@ -2331,6 +2857,83 @@ async function runMigrations() {
         await companyLogo.ensureColumns(pool);
         results.push('M19: companies.logo e logo_invoice ✅');
     } catch (e) { results.push('M19 skipped: ' + e.message); }
+
+    // Migration 20: moneta base per azienda. EUR per tutte (Scaling Catalyst resta com'è);
+    // USD per Oakstone Thirteen, ma solo la prima volta (quando la colonna nasce) e solo se non ha
+    // ancora spese, regole o fatture: con dati già scritti in euro girarla falserebbe le cifre.
+    try {
+        // Conformità per azienda (storico, cancellazione morbida, dati fiscali, Activity): accesa per tutte,
+        // anche per quelle create in futuro, e spenta per Scaling Catalyst (id 13), che resta com'era.
+        await pool.query(`ALTER TABLE companies ADD COLUMN IF NOT EXISTS compliance_enabled BOOLEAN NOT NULL DEFAULT TRUE`);
+        await pool.query(`UPDATE companies SET compliance_enabled = FALSE WHERE id = 13 AND name ILIKE 'scaling%' AND compliance_enabled`);
+        const had = await pool.query(`SELECT 1 FROM information_schema.columns WHERE table_name = 'companies' AND column_name = 'base_currency'`);
+        await pool.query(`ALTER TABLE companies ADD COLUMN IF NOT EXISTS base_currency VARCHAR(3) NOT NULL DEFAULT 'EUR'`);
+        let note = '';
+        if (had.rows.length === 0) {
+            const usd = await pool.query(
+                `UPDATE companies SET base_currency = 'USD'
+                 WHERE id = 14 AND name ILIKE 'oakstone%'
+                   AND NOT EXISTS (SELECT 1 FROM expenses WHERE company_id = 14)
+                   AND NOT EXISTS (SELECT 1 FROM recurring_rules WHERE company_id = 14)
+                   AND NOT EXISTS (SELECT 1 FROM invoices WHERE company_id = 14)`
+            );
+            note = usd.rowCount ? ' (Oakstone → USD)' : ' (Oakstone non girata: ha già dati o non c\'è)';
+        }
+        results.push('M20: companies.base_currency ✅' + note);
+    } catch (e) { results.push('M20 skipped: ' + e.message); }
+
+    // Migration 21: anagrafica fiscale (una riga per azienda).
+    try {
+        await taxProfile.ensureTable(pool);
+        results.push('M21: company_tax_profile ✅');
+    } catch (e) { results.push('M21 skipped: ' + e.message); }
+
+    // Migration 22: il cambio usato si salva in colonne sue (non più solo nel testo delle note) su spese e fatture.
+    // Su una fattura in valuta diversa dalla base, base_total è il totale nella moneta base.
+    try {
+        await pool.query(`ALTER TABLE expenses ADD COLUMN IF NOT EXISTS fx_rate DECIMAL(14, 6)`);
+        await pool.query(`ALTER TABLE expenses ADD COLUMN IF NOT EXISTS fx_rate_date DATE`);
+        await pool.query(`ALTER TABLE expenses ADD COLUMN IF NOT EXISTS fx_source VARCHAR(60)`);
+        await pool.query(`ALTER TABLE invoices ADD COLUMN IF NOT EXISTS base_total DECIMAL(12, 2)`);
+        await pool.query(`ALTER TABLE invoices ADD COLUMN IF NOT EXISTS fx_rate DECIMAL(14, 6)`);
+        await pool.query(`ALTER TABLE invoices ADD COLUMN IF NOT EXISTS fx_rate_date DATE`);
+        await pool.query(`ALTER TABLE invoices ADD COLUMN IF NOT EXISTS fx_source VARCHAR(60)`);
+        results.push('M22: fx_rate/fx_rate_date/fx_source su spese e fatture ✅');
+    } catch (e) { results.push('M22 skipped: ' + e.message); }
+
+    // Migration 23: storico delle modifiche (audit_log), di sola scrittura.
+    try {
+        await audit.ensureTable(pool);
+        results.push('M23: audit_log ✅');
+    } catch (e) { results.push('M23 skipped: ' + e.message); }
+
+    // Migration 24: cancellazioni morbide (deleted_at) su spese, fatture, note spese e ricevute.
+    // L'indice unico delle voci automatiche ignora le righe cancellate, così il comportamento di prima
+    // (una voce automatica tolta può rinascere) non cambia.
+    try {
+        for (const table of ['expenses', 'invoices', 'expense_notes', 'expense_note_receipts']) {
+            try {
+                await pool.query(`ALTER TABLE ${table} ADD COLUMN IF NOT EXISTS deleted_at TIMESTAMP`);
+                await pool.query(`ALTER TABLE ${table} ADD COLUMN IF NOT EXISTS deleted_by INTEGER`);
+            } catch (e) { results.push(`M24 ${table} skipped: ` + e.message); }
+        }
+        await pool.query(`CREATE UNIQUE INDEX IF NOT EXISTS idx_expenses_auto_live
+            ON expenses(company_id, auto_source, auto_period) WHERE auto_source IS NOT NULL AND deleted_at IS NULL`);
+        await pool.query(`DROP INDEX IF EXISTS idx_expenses_auto`);
+        results.push('M24: deleted_at su spese, fatture, note e ricevute ✅');
+    } catch (e) { results.push('M24 skipped: ' + e.message); }
+
+    // Migration 25: una fattura già inviata non si cancella mai davvero (trigger sul database).
+    try {
+        await audit.ensureSentInvoiceGuard(pool);
+        results.push('M25: fatture inviate protette ✅');
+    } catch (e) { results.push('M25 skipped: ' + e.message); }
+
+    // Migration 26: registro dei movimenti Wise (di sola scrittura), classificazioni, nomi «Proprietario», saldi dei prestiti.
+    try {
+        await wiseLedger.ensureTables(pool);
+        results.push('M26: registro movimenti Wise ✅');
+    } catch (e) { results.push('M26 skipped: ' + e.message); }
 
     console.log('Migrations:', results.join(' | '));
     return results;

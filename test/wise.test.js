@@ -290,3 +290,65 @@ test('ogni azienda ha il suo Wise: il suo token, oppure il generale solo se è l
     assert.strictEqual(wise.envForCompany({ WISE_API_TOKEN_14: '   ' }, 14, false), null);
     assert.strictEqual(wise.envForCompany(env, '14; DROP', false).WISE_API_TOKEN, 'token-oakstone', 'dell\'id si leggono solo le cifre');
 });
+
+// ===== Movimenti del conto (registro Wise) =====
+
+const LINE_IN = { type: 'CREDIT', date: '2026-03-02T10:00:00.000Z', amount: { value: 5000, currency: 'USD' }, totalFees: { value: 0, currency: 'USD' },
+    details: { type: 'DEPOSIT', senderName: 'Federico Sestini', paymentReference: 'capitale' }, runningBalance: { value: 5000, currency: 'USD' }, referenceNumber: 'DEPOSIT-77' };
+const LINE_OUT = { type: 'DEBIT', date: '2026-03-05T09:00:00.000Z', amount: { value: -120.5, currency: 'USD' }, totalFees: { value: 1.2, currency: 'USD' },
+    details: { type: 'TRANSFER', recipient: { name: 'Hosting Inc' }, paymentReference: 'fattura 9' }, runningBalance: { value: 4878.3, currency: 'USD' }, referenceNumber: 'TRANSFER-5' };
+const LINE_CONV = { type: 'DEBIT', date: '2026-03-06T09:00:00.000Z', amount: { value: -100, currency: 'EUR' }, totalFees: { value: 0.5, currency: 'EUR' },
+    details: { type: 'CONVERSION', description: 'Converted 100 EUR to USD' }, exchangeDetails: { forAmount: { value: 100, currency: 'EUR' }, toAmount: { value: 108.2, currency: 'USD' }, rate: 1.082 },
+    runningBalance: { value: 10, currency: 'EUR' }, referenceNumber: 'CONVERSION-9' };
+
+test('una riga dell\'estratto diventa un movimento: direzione, controparte, tipo, commissione, saldo', () => {
+    assert.deepStrictEqual(wise.normalizeStatementLine(LINE_IN, 2, 'USD'), {
+        wiseId: '2:DEPOSIT-77:CREDIT', balanceId: 2, date: '2026-03-02T10:00:00.000Z', direction: 'in', amount: 5000, currency: 'USD', fee: 0,
+        kind: 'bonifico', counterparty: 'Federico Sestini', reference: 'capitale', runningBalance: 5000, exchange: null,
+    });
+    const out = wise.normalizeStatementLine(LINE_OUT, 2, 'USD');
+    assert.strictEqual(out.direction, 'out');
+    assert.strictEqual(out.amount, 120.5);
+    assert.strictEqual(out.fee, 1.2);
+    assert.strictEqual(out.counterparty, 'Hosting Inc');
+    const conv = wise.normalizeStatementLine(LINE_CONV, 3, 'EUR');
+    assert.strictEqual(conv.kind, 'conversione');
+    assert.deepStrictEqual(conv.exchange, { from: { value: 100, currency: 'EUR' }, to: { value: 108.2, currency: 'USD' } });
+    assert.strictEqual(wise.normalizeStatementLine({ type: 'CREDIT' }, 2, 'USD'), null);
+    assert.strictEqual(wise.normalizeStatementLine(null, 2, 'USD'), null);
+});
+
+test('i movimenti si leggono dall\'inizio del conto a finestre, senza token nell\'indirizzo', async () => {
+    const { fetchImpl, calls } = fakeWise({
+        'GET /v2/profiles': PROFILES,
+        'GET /v1/profiles/22/balance-statements/2/statement.json': (u) => u.searchParams.get('intervalStart').startsWith('2020-01-01')
+            ? { transactions: [LINE_IN] } : { transactions: [] },
+    });
+    const client = wise.createClient({ token: 'tok-secret', fetchImpl });
+    const rows = await client.movements(2, 'USD', '2026-10-30T00:00:00.000Z');
+    assert.strictEqual(rows.length, 1);
+    const stmts = calls.filter(c => c.key.includes('statement.json'));
+    assert.ok(stmts.length >= 6, 'sei anni = più finestre');
+    for (const c of stmts) {
+        const u = new URL(c.url);
+        assert.ok(u.searchParams.get('intervalStart') && u.searchParams.get('type') === 'COMPACT');
+        assert.ok(!c.url.includes('tok-secret'));
+        assert.ok(new Date(u.searchParams.get('intervalEnd')) - new Date(u.searchParams.get('intervalStart')) <= 361 * 86400000);
+    }
+    assert.strictEqual(stmts[0].url.includes('intervalStart=2020-01-01'), true);
+});
+
+test('se Wise chiede la verifica extra la lettura dei movimenti dà un messaggio chiaro, senza il token', async () => {
+    const { fetchImpl } = fakeWise({
+        'GET /v2/profiles': PROFILES,
+        'GET /v1/profiles/22/balance-statements/2/statement.json': { __status: 403, body: { error: 'forbidden' } },
+    });
+    const client = wise.createClient({ token: 'tok-secret', fetchImpl });
+    await assert.rejects(() => client.movements(2, 'USD', '2026-10-30T00:00:00.000Z'), e => {
+        assert.strictEqual(e.name, 'WiseError');
+        assert.strictEqual(e.status, 502);
+        assert.match(e.message, /verifica extra/);
+        assert.ok(!e.message.includes('tok-secret'));
+        return true;
+    });
+});

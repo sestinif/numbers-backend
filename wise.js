@@ -19,6 +19,10 @@
 const DEFAULT_BASE = 'https://api.wise.com';
 const TIMEOUT_MS = 15000;
 const MAX_RECIPIENT_PAGES = 10;
+// Registro dei movimenti (wise-ledger.js): l'estratto si legge a finestre, perché Wise ne accetta di
+// lunghe al massimo 469 giorni; si parte da una data prima di qualsiasi conto Wise business aperto da noi.
+const LEDGER_WINDOW_DAYS = 360;
+const LEDGER_START = '2020-01-01T00:00:00.000Z';
 
 class WiseError extends Error {
     constructor(message, status) {
@@ -97,6 +101,47 @@ function summarizeRecipient(raw) {
         country: raw.country || '',
         type: raw.type || '',
         account: maskAccount(raw.details),
+    };
+}
+
+
+// Tipo del movimento in parole nostre, dal tipo che Wise mette nei dettagli della riga.
+function movementKind(detailsType) {
+    const t = String(detailsType || '').toUpperCase();
+    if (t === 'CONVERSION') return 'conversione';
+    if (t === 'TRANSFER' || t === 'DEPOSIT' || t === 'MONEY_ADDED' || t === 'DIRECT_DEBIT') return 'bonifico';
+    if (t === 'CARD') return 'carta';
+    if (t.includes('FEE')) return 'commissione';
+    return 'altro';
+}
+
+// Una riga dell'estratto COMPACT di Wise → un movimento nostro. Ritorna null se la riga non è leggibile.
+// `exchange` tiene le due cifre di una conversione così come Wise le dà: serve a calcolare il cambio vero.
+function normalizeStatementLine(t, balanceId, currency) {
+    if (!t || !t.amount || !t.referenceNumber || (t.type !== 'CREDIT' && t.type !== 'DEBIT')) return null;
+    const value = Math.abs(Number(t.amount.value));
+    if (!Number.isFinite(value)) return null;
+    const d = t.details || {};
+    const kind = movementKind(d.type);
+    const incoming = t.type === 'CREDIT';
+    const merchant = d.merchant && d.merchant.name;
+    const recipient = d.recipient && d.recipient.name;
+    const counterparty = String((incoming ? d.senderName : (recipient || merchant)) || recipient || merchant || d.senderName || '').trim().slice(0, 255);
+    const ex = t.exchangeDetails;
+    const side = x => (x && Number.isFinite(Number(x.value)) && x.currency) ? { value: Math.abs(Number(x.value)), currency: x.currency } : null;
+    return {
+        wiseId: `${balanceId}:${t.referenceNumber}:${t.type}`,
+        balanceId: Number(balanceId),
+        date: t.date,
+        direction: incoming ? 'in' : 'out',
+        amount: Math.round(value * 100) / 100,
+        currency: t.amount.currency || currency,
+        fee: Math.round(Math.abs(Number(t.totalFees && t.totalFees.value) || 0) * 100) / 100,
+        kind,
+        counterparty,
+        reference: String(d.paymentReference || d.description || '').trim().slice(0, 255),
+        runningBalance: t.runningBalance && Number.isFinite(Number(t.runningBalance.value)) ? Number(t.runningBalance.value) : null,
+        exchange: ex && side(ex.forAmount) && side(ex.toAmount) ? { from: side(ex.forAmount), to: side(ex.toAmount) } : null,
     };
 }
 
@@ -199,6 +244,36 @@ function createClient({ token, baseUrl, profileId, fetchImpl } = {}) {
                 currency: t.amount && t.amount.currency,
             }))
             .filter(t => t.transferId);
+    }
+
+
+    // TUTTI i movimenti di un saldo (entrate, uscite, conversioni, commissioni), dall'inizio del conto fino a `untilIso`.
+    // Sola lettura. L'estratto si legge a finestre di LEDGER_WINDOW_DAYS giorni. Errori di Wise: sempre WiseError
+    // con un messaggio in italiano (mai il token); un 403 è la verifica forte che un token personale non sa dare.
+    async function movements(balanceId, currency, untilIso, sinceIso) {
+        const profile = await getProfileId();
+        const until = new Date(untilIso);
+        const out = [];
+        let from = new Date(sinceIso || LEDGER_START);
+        while (from < until) {
+            const to = new Date(Math.min(from.getTime() + LEDGER_WINDOW_DAYS * 86400000, until.getTime()));
+            const qs = new URLSearchParams({ currency, intervalStart: from.toISOString(), intervalEnd: to.toISOString(), type: 'COMPACT' }).toString();
+            let data;
+            try {
+                data = await request('GET', `/v1/profiles/${profile}/balance-statements/${Number(balanceId)}/statement.json?${qs}`);
+            } catch (e) {
+                if (e instanceof WiseError && e.status === 403) {
+                    throw new WiseError('Wise non lascia leggere i movimenti del conto da Numbers: serve la verifica extra (autenticazione forte), che un token personale non può dare.', 502);
+                }
+                throw e;
+            }
+            for (const t of (data && data.transactions) || []) {
+                const m = normalizeStatementLine(t, balanceId, currency);
+                if (m) out.push(m);
+            }
+            from = new Date(to.getTime() + 1000);
+        }
+        return out;
     }
 
     async function recipients() {
@@ -304,7 +379,7 @@ function createClient({ token, baseUrl, profileId, fetchImpl } = {}) {
         return request('PUT', `/v1/transfers/${Number(transferId)}/cancel`);
     }
 
-    return { profileId: getProfileId, balances, statement, recipients, createIbanRecipient, quote, createTransfer, fundTransfer, getTransfer, cancelTransfer };
+    return { profileId: getProfileId, balances, statement, movements, recipients, createIbanRecipient, quote, createTransfer, fundTransfer, getTransfer, cancelTransfer };
 }
 
 // Il collegamento Wise di UNA azienda. Ogni azienda può avere il suo token (WISE_API_TOKEN_<id>, e se serve
@@ -332,5 +407,5 @@ function clientFromEnv(env) {
 
 module.exports = {
     WiseError, isConfigured, createClient, clientFromEnv, envForCompany,
-    statusInfo, shouldTrackExpense, transferIdFromReference, validIban, cleanIban, maskAccount, summarizeRecipient, positiveAmount,
+    statusInfo, shouldTrackExpense, normalizeStatementLine, movementKind, transferIdFromReference, validIban, cleanIban, maskAccount, summarizeRecipient, positiveAmount,
 };

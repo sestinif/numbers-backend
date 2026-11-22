@@ -11,6 +11,7 @@
 // Se le chiavi di un fornitore mancano, quel fornitore viene semplicemente saltato.
 
 const { BigQuery } = require('@google-cloud/bigquery');
+const { FX_SOURCE } = require('./currency');
 
 const MESI = ['gennaio', 'febbraio', 'marzo', 'aprile', 'maggio', 'giugno', 'luglio',
     'agosto', 'settembre', 'ottobre', 'novembre', 'dicembre'];
@@ -151,17 +152,18 @@ const PROVIDERS = [
 
 // ===== CAMBIO (BCE via Frankfurter) =====
 // Mese chiuso: cambio dell'ultimo giorno del mese (fisso). Mese in corso: ultimo cambio disponibile.
-async function toEurRate(currency, day) {
-    const cacheKey = `${currency}:${day}`;
+async function toEurRate(currency, day, to = 'EUR') {
+    if (currency === to) return { rate: 1, date: day === 'latest' ? isoDay(new Date()) : day, at: Date.now() };
+    const cacheKey = `${currency}:${to}:${day}`;
     const cached = rateCache[cacheKey];
     if (cached && (day !== 'latest' || Date.now() - cached.at < SYNC_EVERY_MS)) return cached;
 
-    const res = await fetch(`https://api.frankfurter.dev/v1/${day}?from=${currency}&to=EUR`, {
+    const res = await fetch(`https://api.frankfurter.dev/v1/${day}?from=${currency}&to=${to}`, {
         signal: AbortSignal.timeout(5000)
     });
     if (!res.ok) throw new Error(`Cambio ${currency} HTTP ${res.status}`);
     const body = await res.json();
-    const rate = { rate: body.rates.EUR, date: body.date, at: Date.now() };
+    const rate = { rate: body.rates[to], date: body.date, at: Date.now() };
     rateCache[cacheKey] = rate;
     return rate;
 }
@@ -176,8 +178,10 @@ async function upsertExpense(pool, companyId, provider, { period, amount, curren
 
     let eur = amount;
     let exchange = '';
+    let fx = { rate: null, date: null, source: null };
     if (currency !== 'EUR') {
         const { rate, date } = await toEurRate(currency, closed ? lastDayOfMonth : 'latest');
+        fx = { rate, date, source: FX_SOURCE };
         eur = amount * rate;
         exchange = ` = ${fmt(eur)} EUR al cambio BCE del ${itDay(date)} (1 ${currency} = ${fmt(rate, 4)} EUR)`;
     }
@@ -192,19 +196,22 @@ async function upsertExpense(pool, companyId, provider, { period, amount, curren
     if (eur === 0) {
         await pool.query(
             `UPDATE expenses SET amount = 0, date = $1, notes = $2, updated_at = CURRENT_TIMESTAMP
-             WHERE company_id = $3 AND auto_source = $4 AND auto_period = $5`,
+             WHERE company_id = $3 AND auto_source = $4 AND auto_period = $5 AND deleted_at IS NULL`,
             [date, notes, companyId, provider.source, period]
         );
         return;
     }
 
     await pool.query(
-        `INSERT INTO expenses (company_id, description, amount, category, date, notes, auto_source, auto_period)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
-         ON CONFLICT (company_id, auto_source, auto_period) WHERE auto_source IS NOT NULL
+        `INSERT INTO expenses (company_id, description, amount, category, date, notes, auto_source, auto_period,
+                               fx_rate, fx_rate_date, fx_source)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+         ON CONFLICT (company_id, auto_source, auto_period) WHERE auto_source IS NOT NULL AND deleted_at IS NULL
          DO UPDATE SET amount = EXCLUDED.amount, date = EXCLUDED.date, notes = EXCLUDED.notes,
+                       fx_rate = EXCLUDED.fx_rate, fx_rate_date = EXCLUDED.fx_rate_date, fx_source = EXCLUDED.fx_source,
                        updated_at = CURRENT_TIMESTAMP`,
-        [companyId, `API ${provider.label} — ${monthName}`, eur, CATEGORY, date, notes, provider.source, period]
+        [companyId, `API ${provider.label} — ${monthName}`, eur, CATEGORY, date, notes, provider.source, period,
+         fx.rate, fx.date, fx.source]
     );
 }
 
