@@ -1809,6 +1809,12 @@ async function wiseEnvFor(companyId) {
     return wise.envForCompany(process.env, companyId, await isWiseCompany(companyId));
 }
 
+// Il cliente Wise di questa azienda: col nome, così fra più profili business prende il suo.
+async function wiseClientFor(companyId, wiseEnv) {
+    const r = await pool.query('SELECT name, compliance_enabled FROM companies WHERE id = $1', [companyId]);
+    return wise.clientFromEnv(wiseEnv, r.rows[0]);
+}
+
 app.get('/api/companies/:companyId/wise/enabled', authenticateToken, async (req, res) => {
     try {
         if (!(await ownCompany(req.params.companyId, req.user.id))) return res.status(404).json({ error: 'Azienda non trovata' });
@@ -1826,7 +1832,7 @@ app.get('/api/companies/:companyId/wise', authenticateToken, async (req, res) =>
         if (!(await ownCompany(companyId, req.user.id))) return res.status(404).json({ error: 'Azienda non trovata' });
         const wiseEnv = await wiseEnvFor(companyId);
         if (!wiseEnv) return res.json({ configured: false, otherCompany: true });
-        const client = wise.clientFromEnv(wiseEnv);
+        const client = await wiseClientFor(companyId, wiseEnv);
         const [balances, recipients] = await Promise.all([client.balances(), client.recipients()]);
         const changed = await wisePayments.refresh(pool, client, companyId, aiCosts.toEurRate);
         const labels = await wisePayments.getLabels(pool, companyId);
@@ -1846,7 +1852,7 @@ app.post('/api/companies/:companyId/wise/quote', authenticateToken, async (req, 
         if (!(await ownCompany(companyId, req.user.id))) return res.status(404).json({ error: 'Azienda non trovata' });
         const wiseEnv = await wiseEnvFor(companyId);
         if (!wiseEnv) return res.status(400).json(NOT_WISE_COMPANY);
-        const client = wise.clientFromEnv(wiseEnv);
+        const client = await wiseClientFor(companyId, wiseEnv);
         const recipient = (await client.recipients()).find(r => String(r.id) === String(req.body.recipientId));
         if (!recipient) return res.status(400).json({ error: 'Beneficiario non trovato su Wise.' });
         const quote = await client.quote({
@@ -1876,7 +1882,7 @@ app.post('/api/companies/:companyId/wise/payments', authenticateToken, async (re
             const refused = checkPayPin(companyId, body.pin);
             if (refused) return res.status(refused.status).json({ error: refused.error });
         }
-        const client = wise.clientFromEnv(wiseEnv);
+        const client = await wiseClientFor(companyId, wiseEnv);
         const limits = wiseLimits();
         // Con l'invio immediato, se il saldo non basta il bonifico non nasce nemmeno (requireBalance).
         let row = await wisePayments.prepare(pool, client, companyId, body, limits, { requireBalance: sendNow });
@@ -1908,7 +1914,7 @@ app.post('/api/companies/:companyId/wise/payments/:paymentId/send', authenticate
         if (!wiseEnv) return res.status(400).json(NOT_WISE_COMPANY);
         const refused = checkPayPin(companyId, (req.body || {}).pin);
         if (refused) return res.status(refused.status).json({ error: refused.error });
-        const sent = await wisePayments.send(pool, wise.clientFromEnv(wiseEnv), companyId, paymentId, wiseLimits());
+        const sent = await wisePayments.send(pool, await wiseClientFor(companyId, wiseEnv), companyId, paymentId, wiseLimits());
         console.log(`[bonifico] inviato dall'azienda ${companyId}: ${sent.row.id} (Wise ${sent.row.wise_transfer_id})`);
         res.json(wisePayments.publicPayment(sent.row, await wisePayments.getLabels(pool, companyId)));
     } catch (error) {
@@ -1923,7 +1929,7 @@ app.post('/api/companies/:companyId/wise/payments/:paymentId/cancel', authentica
         if (!(await ownCompany(companyId, req.user.id))) return res.status(404).json({ error: 'Azienda non trovata' });
         const wiseEnv = await wiseEnvFor(companyId);
         if (!wiseEnv) return res.status(400).json(NOT_WISE_COMPANY);
-        const row = await wisePayments.cancel(pool, wise.clientFromEnv(wiseEnv), companyId, paymentId);
+        const row = await wisePayments.cancel(pool, await wiseClientFor(companyId, wiseEnv), companyId, paymentId);
         res.json(wisePayments.publicPayment(row));
     } catch (error) {
         wiseFail(res, error, 'Errore nell\'annullamento del bonifico');
@@ -1965,7 +1971,8 @@ async function syncWithdrawals(companyId) {
     withdrawalsSync.set(String(companyId), state);
     if (state.running) return state.running;
     if (state.result && Date.now() - state.at < WITHDRAWALS_SYNC_EVERY_MS) return state.result;
-    state.running = withdrawals.syncFromStatement(pool, wise.clientFromEnv(wiseEnv), companyId, aiCosts.toEurRate)
+    state.running = wiseClientFor(companyId, wiseEnv)
+        .then(client => withdrawals.syncFromStatement(pool, client, companyId, aiCosts.toEurRate))
         .then(result => { state.result = result; state.at = Date.now(); return result; })
         .finally(() => { state.running = null; });
     return state.running;
@@ -2024,7 +2031,7 @@ async function runLedgerSync(company, { force } = {}) {
     const wait = force ? LEDGER_MANUAL_MIN_MS : LEDGER_SYNC_EVERY_MS;
     // Letto da poco: si risponde con l'esito dell'ultima lettura, senza dire che ha aggiunto altro adesso.
     if (state.result && Date.now() - state.at < wait) return { ...state.result, added: 0, cached: true };
-    state.running = wiseLedger.sync(pool, wise.clientFromEnv(env), company.id, company.base_currency || 'USD', aiCosts.toEurRate)
+    state.running = wiseLedger.sync(pool, wise.clientFromEnv(env, company), company.id, company.base_currency || 'USD', aiCosts.toEurRate)
         .then(async result => {
             state.result = result; state.at = Date.now();
             if (result.added > 0) {
@@ -2300,7 +2307,7 @@ app.post('/api/companies/:companyId/wise/recipients', authenticateToken, async (
         if (!(await ownCompany(companyId, req.user.id))) return res.status(404).json({ error: 'Azienda non trovata' });
         const wiseEnv = await wiseEnvFor(companyId);
         if (!wiseEnv) return res.status(400).json(NOT_WISE_COMPANY);
-        const made = await wise.clientFromEnv(wiseEnv).createIbanRecipient(req.body || {});
+        const made = await (await wiseClientFor(companyId, wiseEnv)).createIbanRecipient(req.body || {});
         res.status(201).json(made);
     } catch (error) {
         wiseFail(res, error, 'Errore nella creazione del beneficiario');

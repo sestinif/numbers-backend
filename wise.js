@@ -177,9 +177,34 @@ function errorMessage(status, body) {
     return text ? String(text) : `Wise ha risposto con un errore (${status}).`;
 }
 
+// ===== Profilo business =====
+// Un accesso Wise può vedere più società: il profilo si riconosce dal nome dell'azienda di Numbers, mai dal posto in lista.
+
+function profileName(p) {
+    return String((p && (p.businessName || p.fullName || (p.details && p.details.name) || p.name)) || '').trim();
+}
+
+function normCompanyName(name) {
+    return String(name || '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase()
+        .replace(/[^a-z0-9]+/g, ' ')
+        .split(' ').filter(w => w && !['llc', 'l', 'c', 'ltd', 'limited', 'inc', 'srl'].includes(w)).join(' ');
+}
+
+// `strict`: il nome deve combaciare anche se il profilo business è uno solo (il registro dei movimenti non si cancella).
+function pickBusinessProfile(profiles, { companyName, strict } = {}) {
+    const business = (profiles || []).filter(p => String(p.type).toUpperCase() === 'BUSINESS');
+    if (!business.length) throw new WiseError('Su questo accesso Wise non c\'è un profilo business.', 0);
+    if (business.length === 1 && !strict) return business[0];
+    const wanted = normCompanyName(companyName);
+    const matches = wanted ? business.filter(p => normCompanyName(profileName(p)) === wanted) : [];
+    if (matches.length === 1) return matches[0];
+    const list = business.map(p => `${profileName(p) || 'senza nome'} (ID ${p.id})`).join(', ');
+    throw new WiseError(`Non so quale profilo Wise è ${companyName ? `di «${companyName}»` : 'di questa azienda'}, e non leggo niente. Profili business visibili: ${list}. Metti l'ID giusto su Render nella variabile del profilo Wise (WISE_PROFILE_ID_<id azienda>).`, 0);
+}
+
 // ===== Cliente =====
 
-function createClient({ token, baseUrl, profileId, fetchImpl } = {}) {
+function createClient({ token, baseUrl, profileId, companyName, strictProfile, fetchImpl } = {}) {
     const doFetch = fetchImpl || fetch;
     const base = (baseUrl || DEFAULT_BASE).replace(/\/+$/, '');
     let knownProfile = profileId ? Number(profileId) : null;
@@ -206,9 +231,7 @@ function createClient({ token, baseUrl, profileId, fetchImpl } = {}) {
     async function getProfileId() {
         if (knownProfile) return knownProfile;
         const profiles = await request('GET', '/v2/profiles');
-        const business = (profiles || []).find(p => String(p.type).toUpperCase() === 'BUSINESS');
-        if (!business) throw new WiseError('Su questo accesso Wise non c\'è un profilo business.', 0);
-        knownProfile = business.id;
+        knownProfile = pickBusinessProfile(profiles, { companyName, strict: strictProfile }).id;
         return knownProfile;
     }
 
@@ -397,15 +420,19 @@ function envForCompany(env, companyId, usesDefault) {
     return null;
 }
 
-function clientFromEnv(env) {
+// `company`: la riga dell'azienda di Numbers (nome e conformità), per riconoscere il suo profilo.
+function clientFromEnv(env, company, fetchImpl) {
     return createClient({
         token: env.WISE_API_TOKEN.trim(),
         baseUrl: env.WISE_API_BASE,
         profileId: env.WISE_PROFILE_ID,
+        companyName: company && company.name,
+        strictProfile: !!(company && company.compliance_enabled),
+        fetchImpl,
     });
 }
 
 module.exports = {
-    WiseError, isConfigured, createClient, clientFromEnv, envForCompany,
+    WiseError, isConfigured, createClient, clientFromEnv, envForCompany, pickBusinessProfile,
     statusInfo, shouldTrackExpense, normalizeStatementLine, movementKind, transferIdFromReference, validIban, cleanIban, maskAccount, summarizeRecipient, positiveAmount,
 };

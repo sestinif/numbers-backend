@@ -352,3 +352,40 @@ test('se Wise chiede la verifica extra la lettura dei movimenti dà un messaggio
         return true;
     });
 });
+
+const DUE_SOCIETA = [
+    { id: 11, type: 'PERSONAL', fullName: 'Federico Sestini' },
+    { id: 22, type: 'BUSINESS', businessName: 'Scaling Catalyst LLC' },
+    { id: 33, type: 'BUSINESS', businessName: 'Oakstone Thirteen L.L.C.' },
+];
+
+test('più profili business: si prende quello col nome dell\'azienda, non il primo', async () => {
+    const { fetchImpl } = fakeWise({ 'GET /v2/profiles': DUE_SOCIETA });
+    const oak = wise.clientFromEnv({ WISE_API_TOKEN: 't' }, { name: 'Oakstone Thirteen LLC', compliance_enabled: true }, fetchImpl);
+    assert.strictEqual(await oak.profileId(), 33);
+    const sc = wise.clientFromEnv({ WISE_API_TOKEN: 't' }, { name: 'Scaling Catalyst LLC', compliance_enabled: false }, fetchImpl);
+    assert.strictEqual(await sc.profileId(), 22);
+});
+
+test('nome che non combacia: si ferma, elenca i profili e non legge niente', async () => {
+    const { fetchImpl, calls } = fakeWise({ 'GET /v2/profiles': DUE_SOCIETA });
+    const client = wise.clientFromEnv({ WISE_API_TOKEN: 't' }, { name: 'Nuova LLC', compliance_enabled: true }, fetchImpl);
+    await assert.rejects(client.balances(), e => e instanceof wise.WiseError && /ID 22/.test(e.message) && /ID 33/.test(e.message));
+    assert.strictEqual(calls.length, 1, 'dopo l\'elenco dei profili non chiede altro');
+    await assert.rejects(wise.createClient({ token: 't', fetchImpl }).profileId(), /Profili business visibili/);
+});
+
+test('un solo profilo di un\'altra società: con la conformità accesa non si legge, Scaling resta com\'era', async () => {
+    const { fetchImpl } = fakeWise({ 'GET /v2/profiles': PROFILES });
+    const oak = wise.clientFromEnv({ WISE_API_TOKEN: 't' }, { name: 'Oakstone Thirteen LLC', compliance_enabled: true }, fetchImpl);
+    await assert.rejects(oak.profileId(), /Scaling Catalyst LLC \(ID 22\)/);
+    const sc = wise.clientFromEnv({ WISE_API_TOKEN: 't' }, { name: 'Altro nome', compliance_enabled: false }, fetchImpl);
+    assert.strictEqual(await sc.profileId(), 22);
+});
+
+test('il profilo fissato su Render vale più del nome', async () => {
+    const { fetchImpl, calls } = fakeWise({});
+    const client = wise.clientFromEnv({ WISE_API_TOKEN: 't', WISE_PROFILE_ID: '33' }, { name: 'Altro', compliance_enabled: true }, fetchImpl);
+    assert.strictEqual(await client.profileId(), 33);
+    assert.strictEqual(calls.length, 0);
+});
