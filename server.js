@@ -29,6 +29,7 @@ const softDelete = require('./soft-delete');
 const taxProfile = require('./tax-profile');
 const form5472Pack = require('./form-5472-pack');
 const wiseLedger = require('./wise-ledger');
+const wiseCleanup = require('./wise-cleanup');
 
 // Multer: memory storage, 5MB max, only images/pdf
 const receiptUpload = multer({
@@ -2941,6 +2942,12 @@ async function runMigrations() {
         await wiseLedger.ensureTables(pool);
         results.push('M26: registro movimenti Wise ✅');
     } catch (e) { results.push('M26 skipped: ' + e.message); }
+
+    // Migration 27: toglie (archiviandoli) i movimenti di un'altra società finiti nel Wise di Oakstone. Una volta sola.
+    try {
+        const r = await wiseCleanup.run(pool);
+        results.push(r.applied ? `M27: pulizia Wise Oakstone ✅ ${r.movements} movimenti, ${r.withdrawals} prelievi` : `M27: ${r.reason}`);
+    } catch (e) { results.push('M27 skipped: ' + e.message); }
 
     console.log('Migrations:', results.join(' | '));
     return results;
