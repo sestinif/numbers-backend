@@ -30,6 +30,7 @@ const taxProfile = require('./tax-profile');
 const form5472Pack = require('./form-5472-pack');
 const wiseLedger = require('./wise-ledger');
 const wiseCleanup = require('./wise-cleanup');
+const invoicePayments = require('./invoice-payments');
 
 // Multer: memory storage, 5MB max, only images/pdf
 const receiptUpload = multer({
@@ -747,7 +748,7 @@ app.get('/api/companies/:companyId/invoices', authenticateToken, async (req, res
             'SELECT i.*, c.name as customer_name FROM invoices i LEFT JOIN customers c ON i.customer_id = c.id WHERE i.company_id = $1 AND i.deleted_at IS NULL ORDER BY i.date DESC',
             [companyId]
         );
-        res.json(result.rows);
+        res.json(result.rows.map(invoicePayments.present));
     } catch (error) {
         console.error('Errore get invoices:', error);
         res.status(500).json({ error: 'Errore nel recupero fatture' });
@@ -793,7 +794,7 @@ app.post('/api/companies/:companyId/invoices', authenticateToken, async (req, re
             await logChange(db, req, Number(companyId), 'invoice', result.rows[0].id, 'create', null, result.rows[0]);
             return result.rows[0];
         });
-        res.status(201).json(row);
+        res.status(201).json(invoicePayments.present(row));
     } catch (error) {
         if (error.status) return res.status(error.status).json({ error: error.message });
         console.error('Errore create invoice:', error);
@@ -833,11 +834,37 @@ app.put('/api/invoices/:id', authenticateToken, async (req, res) => {
             await logChange(db, req, prev.company_id, 'invoice', prev.id, 'update', prev, result.rows[0]);
             return result.rows[0];
         });
-        res.json(row);
+        res.json(invoicePayments.present(row));
     } catch (error) {
         if (error.status) return res.status(error.status).json({ error: error.message });
         console.error('Errore update invoice:', error);
         res.status(500).json({ error: 'Errore nell\'aggiornamento fattura' });
+    }
+});
+
+// Spunta «Pagata». Corpo: { paid: true|false, paid_date?: 'YYYY-MM-DD' }. Senza data vale oggi (ora italiana);
+// una fattura già pagata e risegnata senza data resta com'è. La modifica della fattura non tocca la spunta.
+app.put('/api/invoices/:id/paid', authenticateToken, async (req, res) => {
+    const { id } = req.params;
+    const input = invoicePayments.parseInput(req.body, withdrawals.dayInRome(new Date()));
+    if (input.error) return res.status(400).json({ error: input.error });
+
+    try {
+        const check = await pool.query(
+            'SELECT i.id FROM invoices i JOIN companies co ON i.company_id = co.id WHERE i.id = $1 AND co.user_id = $2 AND i.deleted_at IS NULL',
+            [id, req.user.id]
+        );
+        if (check.rows.length === 0) {
+            return res.status(404).json({ error: 'Fattura non trovata' });
+        }
+        const row = await withTx(db => invoicePayments.setPaid(db, {
+            id, userId: req.user.id, paid: input.paid, paid_date: input.paid_date, dateGiven: !!req.body.paid_date
+        }));
+        if (!row) return res.status(404).json({ error: 'Fattura non trovata' });
+        res.json(row);
+    } catch (error) {
+        console.error('Errore spunta fattura:', error);
+        res.status(500).json({ error: 'Errore nel salvare il pagamento' });
     }
 });
 
@@ -2948,6 +2975,17 @@ async function runMigrations() {
         const r = await wiseCleanup.run(pool);
         results.push(r.applied ? `M27: pulizia Wise Oakstone ✅ ${r.movements} movimenti, ${r.withdrawals} prelievi` : `M27: ${r.reason}`);
     } catch (e) { results.push('M27 skipped: ' + e.message); }
+
+    // Migration 28: spunta «Pagata» sulle fatture (paid, paid_date) e allineamento dello storico, una volta sola:
+    // saldato tutto ciò che è prima di novembre 2026, tranne ottobre di della Vittoria e Limitless.
+    try {
+        await invoicePayments.ensureColumns(pool);
+        const r = await invoicePayments.runBackfill(pool);
+        if (r.applied) {
+            console.log(r.lines.join('\n'));
+            results.push(`M28: fatture pagate ✅ ${r.paid} saldate, ${r.unpaid} da incassare`);
+        } else results.push(`M28: ${r.reason}`);
+    } catch (e) { results.push('M28 skipped: ' + e.message); }
 
     console.log('Migrations:', results.join(' | '));
     return results;
