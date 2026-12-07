@@ -8,7 +8,7 @@
 // Non ha chiavi esterne (né verso aziende né verso utenti), così nemmeno cancellare un'azienda
 // o un utente può toccare lo storico.
 
-const ENTITIES = ['expense', 'invoice', 'receipt', 'recurring_rule', 'expense_note', 'tax_profile', 'company', 'account_move', 'wise_movement', 'wise_owner_name', 'owner_loan'];
+const ENTITIES = ['expense', 'invoice', 'receipt', 'recurring_rule', 'expense_note', 'tax_profile', 'company', 'account_move', 'wise_movement', 'wise_owner_name', 'owner_loan', 'reminder_skip'];
 const ACTIONS = ['create', 'update', 'delete'];
 const MAX_LIMIT = 500;
 

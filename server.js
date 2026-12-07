@@ -31,6 +31,7 @@ const form5472Pack = require('./form-5472-pack');
 const wiseLedger = require('./wise-ledger');
 const wiseCleanup = require('./wise-cleanup');
 const invoicePayments = require('./invoice-payments');
+const invoiceReminders = require('./invoice-reminders');
 
 // Multer: memory storage, 5MB max, only images/pdf
 const receiptUpload = multer({
@@ -865,6 +866,50 @@ app.put('/api/invoices/:id/paid', authenticateToken, async (req, res) => {
     } catch (error) {
         console.error('Errore spunta fattura:', error);
         res.status(500).json({ error: 'Errore nel salvare il pagamento' });
+    }
+});
+
+// Promemoria «fatture da fare»: i clienti tolti dal suggerimento del mese (invoice-reminders.js).
+// Il suggerimento e la previsione si calcolano nella pagina, dalle fatture dell'azienda.
+app.get('/api/companies/:companyId/invoice-reminders', authenticateToken, async (req, res) => {
+    try {
+        const companyId = Number(req.params.companyId);
+        if (!(await ownCompany(companyId, req.user.id))) return res.status(404).json({ error: 'Azienda non trovata' });
+        const month = withdrawals.dayInRome(new Date()).slice(0, 7);
+        res.json({ month, skips: await invoiceReminders.list(pool, companyId, month) });
+    } catch (error) {
+        console.error('Errore promemoria fatture:', error);
+        res.status(500).json({ error: 'Errore nel recupero dei promemoria' });
+    }
+});
+
+app.post('/api/companies/:companyId/invoice-reminders/skips', authenticateToken, async (req, res) => {
+    const input = invoiceReminders.parseSkip(req.body);
+    if (input.error) return res.status(400).json({ error: input.error });
+    try {
+        const companyId = Number(req.params.companyId);
+        if (!(await ownCompany(companyId, req.user.id))) return res.status(404).json({ error: 'Azienda non trovata' });
+        const row = await withTx(db => invoiceReminders.add(db, { companyId, userId: req.user.id, customerId: input.customer_id, month: input.month }));
+        if (!row) return res.status(404).json({ error: 'Cliente non trovato' });
+        res.json(row);
+    } catch (error) {
+        console.error('Errore togli dal promemoria:', error);
+        res.status(500).json({ error: 'Errore nel salvare il promemoria' });
+    }
+});
+
+app.delete('/api/companies/:companyId/invoice-reminders/skips/:id', authenticateToken, async (req, res) => {
+    const id = Number(req.params.id);
+    if (!Number.isInteger(id) || id <= 0) return res.status(404).json({ error: 'Non trovato' });
+    try {
+        const companyId = Number(req.params.companyId);
+        if (!(await ownCompany(companyId, req.user.id))) return res.status(404).json({ error: 'Azienda non trovata' });
+        const row = await withTx(db => invoiceReminders.remove(db, { companyId, userId: req.user.id, id }));
+        if (!row) return res.status(404).json({ error: 'Non trovato' });
+        res.json(row);
+    } catch (error) {
+        console.error('Errore rimetti nel promemoria:', error);
+        res.status(500).json({ error: 'Errore nel salvare il promemoria' });
     }
 });
 
@@ -2986,6 +3031,12 @@ async function runMigrations() {
             results.push(`M28: fatture pagate ✅ ${r.paid} saldate, ${r.unpaid} da incassare`);
         } else results.push(`M28: ${r.reason}`);
     } catch (e) { results.push('M28 skipped: ' + e.message); }
+
+    // Migration 29: promemoria «fatture da fare», i clienti tolti dal suggerimento del mese.
+    try {
+        await invoiceReminders.ensureTable(pool);
+        results.push('M29: invoice_reminder_skips ✅');
+    } catch (e) { results.push('M29 skipped: ' + e.message); }
 
     console.log('Migrations:', results.join(' | '));
     return results;
